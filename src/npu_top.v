@@ -93,6 +93,17 @@ module npu_top #(
     localparam DMA_WORDS = DMA_DATA_W / 32;
     localparam DMA_SEL_W = DMA_DATA_W / 8;
 
+    // Elastic unified IFM/OFM activation pool geometry (default: 5 x 16KB = 80KB)
+    localparam ACT_BANK_DEPTH   = (((IFM_DEPTH % 4096) == 0) && ((OFM_DEPTH % 4096) == 0))
+                                ? 4096
+                                : ((IFM_DEPTH < OFM_DEPTH) ? IFM_DEPTH : OFM_DEPTH);
+    localparam TOTAL_ACT_DEPTH  = IFM_DEPTH + OFM_DEPTH;
+    localparam NUM_ACT_BANKS    = TOTAL_ACT_DEPTH / ACT_BANK_DEPTH;
+    localparam DEFAULT_P0_BANKS = IFM_DEPTH / ACT_BANK_DEPTH;
+    localparam ACT_ADDR_W       = $clog2(TOTAL_ACT_DEPTH);
+    localparam WGT_ADDR_W       = $clog2(WGT_DEPTH);
+    localparam PARAM_ADDR_W     = $clog2(PARAM_DEPTH);
+
     // ════════════════════════════════════════════════════════════════════
     // Internal wires
     // ════════════════════════════════════════════════════════════════════
@@ -160,6 +171,47 @@ module npu_top #(
     wire [31:0] reg_post_param_count, reg_post_clamp;
     wire [31:0] reg_post_act_cfg, reg_post_add_param_addr;
     wire [31:0] reg_post_add_input_addr, reg_post_add_stride;
+
+    // --- Elastic Unified IFM / OFM Activation Pool Split ---
+    // reg_dma_ctrl[11:8] selects Partition 0 bank count in [1 .. NUM_ACT_BANKS-1]
+    // (0 = default DEFAULT_P0_BANKS = 2 -> 32KB IFM + 48KB OFM).
+    // Latched at layer/super-block start and held across untiled FUSE_MID/END
+    // role swaps so resident activations keep their physical bank boundary.
+    wire        is_dw_stream_cfg = (reg_layer_mode[3:0] == 4'd1)
+                                && (reg_tile_cfg[15:0] == 16'd0)
+                                && ({8'd0, reg_kernel_size[7:0]} == reg_in_dim_hw[31:16])
+                                && ({8'd0, reg_kernel_size[15:8]} == reg_in_dim_hw[15:0])
+                                && (reg_out_dim_hw == 32'h0001_0001)
+                                && ((reg_dma_in_size >> 2) > IFM_DEPTH);
+    wire        is_pool_stream_cfg = (reg_layer_mode[3:0] == 4'd3)
+                                  && reg_pool_cfg[20]
+                                  && (reg_tile_cfg[15:0] == 16'd0)
+                                  && ((reg_dma_in_size >> 2) > IFM_DEPTH);
+    wire        is_slice_stream_cfg = is_dw_stream_cfg || is_pool_stream_cfg;
+    wire [3:0]  raw_ifm_banks = reg_dma_ctrl[11:8];
+    wire [3:0]  req_p0_banks  = (is_slice_stream_cfg
+                                 || (raw_ifm_banks == 4'd0)
+                                 || (raw_ifm_banks >= NUM_ACT_BANKS[3:0]))
+                              ? DEFAULT_P0_BANKS[3:0]
+                              : raw_ifm_banks;
+    wire        start_keeps_sram = !ctrl_super_req
+                                && (reg_dma_ctrl[2] || reg_dma_ctrl[3])
+                                && (reg_tile_cfg[15:0] == 16'd0);
+    reg  [3:0]  latched_p0_banks;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n)
+            latched_p0_banks <= DEFAULT_P0_BANKS[3:0];
+        else if (ctrl_soft_rst)
+            latched_p0_banks <= DEFAULT_P0_BANKS[3:0];
+        else if (ctrl_start && !hw_busy && !start_keeps_sram)
+            latched_p0_banks <= req_p0_banks;
+    end
+    wire [3:0]  eff_p0_banks  = (!hw_busy && !start_keeps_sram)
+                              ? req_p0_banks
+                              : latched_p0_banks;
+    wire [3:0]  eff_p1_banks  = NUM_ACT_BANKS[3:0] - eff_p0_banks;
+    wire [15:0] p0_half_words = ({12'd0, eff_p0_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
+    wire [15:0] p1_half_words = ({12'd0, eff_p1_banks} * ACT_BANK_DEPTH[15:0]) >> 1;
 
     // --- Controller ↔ DMA ---
     wire        dma_start, dma_dir;
@@ -646,8 +698,8 @@ module npu_top #(
         .db_prefetch_done   (db_prefetch_done),
         .ctrl_store_phase   (ctrl_store_phase),
         .tile_done          (tile_done),
-        .cfg_act_bank_offset({1'b0, IFM_DEPTH[15:1]}),
-        .cfg_ofm_bank_offset({1'b0, OFM_DEPTH[15:1]}),
+        .cfg_act_bank_offset(p0_half_words),
+        .cfg_ofm_bank_offset(p1_half_words),
         // Auto-restart
         .ctrl_auto_next  (ctrl_auto_next),
         .cfg_layer_count (reg_layer_count)
@@ -875,17 +927,9 @@ module npu_top #(
     // SRAM Banks
     // ════════════════════════════════════════════════════════════════════
 
-    // Address width calculations
-    localparam ACT_ADDR_W   = $clog2(
-        (IFM_DEPTH > OFM_DEPTH) ? IFM_DEPTH : OFM_DEPTH);
-    localparam IFM_ADDR_W   = $clog2(IFM_DEPTH);
-    localparam WGT_ADDR_W   = $clog2(WGT_DEPTH);
-    localparam PARAM_ADDR_W = $clog2(PARAM_DEPTH);
-
-    // --- IFM / OFM SRAMs (phys0 = u_sram_act, phys1 = u_sram_ofm) ---
-    // Port A: 32-bit DMA (load → IFM, store → OFM; concat preload → OFM)
-    // Port B: IFM 256-bit read; OFM 256-bit RMW read + 32-bit write
-    // act_role_swap swaps the two physical banks so a fused next layer
+    // Port A: DMA (load -> IFM, store -> OFM; concat preload -> OFM)
+    // Port B: IFM 512-bit read; OFM 512-bit RMW/store read + write
+    // act_role_swap swaps the two logical partitions so a fused next layer
     // reads the previous OFM without a memcpy.
     wire                    act_a_en;
     wire [DMA_WORDS-1:0]    act_a_we;
@@ -905,42 +949,41 @@ module npu_top #(
     wire [`SRAM_B_WIDTH-1:0] ofm_b_rdata;
     wire                    act_phys0_b_we, ofm_phys1_b_we;
 
-    npu_sram_wide #(
-        .DEPTH    (IFM_DEPTH),
-        .PORT_A_W (DMA_DATA_W)
-    ) u_sram_act (
-        .clk    (clk),
-        .a_en   (act_a_en),
-        .a_we   (act_a_we),
-        .a_addr (act_a_addr[IFM_ADDR_W-1:0]),
-        .a_wdata(act_a_wdata),
-        .a_rdata(act_a_rdata),
-        .b_en   (act_b_en),
-        .b_we   (act_phys0_b_we),
-        .b_addr (act_b_addr[IFM_ADDR_W-1:0]),
-        .b_wdata(act_b_wr_data),
-        .b_wmask(act_phys0_b_we ? act_b_wr_mask : 64'd0),
-        .b_wdata_wide(act_b_wr_wide),
-        .b_rdata(act_b_rdata)
-    );
-
-    npu_sram_wide #(
-        .DEPTH    (OFM_DEPTH),
-        .PORT_A_W (DMA_DATA_W)
-    ) u_sram_ofm (
-        .clk    (clk),
-        .a_en   (ofm_a_en),
-        .a_we   (ofm_a_we),
-        .a_addr (ofm_a_addr),
-        .a_wdata(ofm_a_wdata),
-        .a_rdata(ofm_a_rdata),
-        .b_en   (ofm_b_en),
-        .b_we   (ofm_phys1_b_we),
-        .b_addr (ofm_b_addr),
-        .b_wdata(act_b_wr_data),
-        .b_wmask(ofm_phys1_b_we ? act_b_wr_mask : 64'd0),
-        .b_wdata_wide(act_b_wr_wide),
-        .b_rdata(ofm_b_rdata)
+    npu_act_pool #(
+        .BANK_DEPTH (ACT_BANK_DEPTH),
+        .NUM_BANKS  (NUM_ACT_BANKS),
+        .ADDR_W     (ACT_ADDR_W),
+        .PORT_A_W   (DMA_DATA_W)
+    ) u_act_pool (
+        .clk            (clk),
+        .rst_n          (rst_n),
+        .p0_banks       (eff_p0_banks),
+        // Partition 0 (logical phys0)
+        .p0_a_en        (act_a_en),
+        .p0_a_we        (act_a_we),
+        .p0_a_addr      (act_a_addr),
+        .p0_a_wdata     (act_a_wdata),
+        .p0_a_rdata     (act_a_rdata),
+        .p0_b_en        (act_b_en),
+        .p0_b_we        (act_phys0_b_we),
+        .p0_b_addr      (act_b_addr),
+        .p0_b_wdata     (act_b_wr_data),
+        .p0_b_wmask     (act_phys0_b_we ? act_b_wr_mask : 64'd0),
+        .p0_b_wdata_wide(act_b_wr_wide),
+        .p0_b_rdata     (act_b_rdata),
+        // Partition 1 (logical phys1)
+        .p1_a_en        (ofm_a_en),
+        .p1_a_we        (ofm_a_we),
+        .p1_a_addr      (ofm_a_addr),
+        .p1_a_wdata     (ofm_a_wdata),
+        .p1_a_rdata     (ofm_a_rdata),
+        .p1_b_en        (ofm_b_en),
+        .p1_b_we        (ofm_phys1_b_we),
+        .p1_b_addr      (ofm_b_addr),
+        .p1_b_wdata     (act_b_wr_data),
+        .p1_b_wmask     (ofm_phys1_b_we ? act_b_wr_mask : 64'd0),
+        .p1_b_wdata_wide(act_b_wr_wide),
+        .p1_b_rdata     (ofm_b_rdata)
     );
 
     // --- Weight SRAM ---
@@ -1147,15 +1190,14 @@ module npu_top #(
     // Compute engine handles full pipeline (compute + PPU + writeback) internally
     assign compute_done = compute_done_w;
 
-    // DB_EN places the current tile in one half of the bank compute is
-    // reading. After a fusion swap that bank is the physical OFM, whose
-    // half is larger than the IFM half.
+    // DB_EN places the current tile in one half of the partition compute is
+    // reading. After a fusion swap that partition is phys1 rather than phys0.
     wire [ACT_ADDR_W-1:0] ifm_db_half = act_role_swap
-        ? OFM_DEPTH[ACT_ADDR_W-1:0] >> 1
-        : IFM_DEPTH[ACT_ADDR_W-1:0] >> 1;
+        ? p1_half_words[ACT_ADDR_W-1:0]
+        : p0_half_words[ACT_ADDR_W-1:0];
     wire [ACT_ADDR_W-1:0] ofm_db_half = act_role_swap
-        ? IFM_DEPTH[ACT_ADDR_W-1:0] >> 1
-        : OFM_DEPTH[ACT_ADDR_W-1:0] >> 1;
+        ? p0_half_words[ACT_ADDR_W-1:0]
+        : p1_half_words[ACT_ADDR_W-1:0];
     wire [ACT_ADDR_W-1:0] effective_act_base = reg_sram_base[ACT_ADDR_W-1:0]
         + (db_en_is_active && ping_pong_flag ? ifm_db_half : {ACT_ADDR_W{1'b0}});
     // Store DMA adds this same OFM half. The IFM half is a different size.

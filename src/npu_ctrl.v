@@ -313,18 +313,20 @@ module npu_ctrl #(
     // Output words = out_size / 4
     wire [15:0] out_words = cfg_dma_out_size[17:2];
 
-    // IFM and OFM are different sizes. Fusion swaps the physical banks, so
-    // the capacity check uses the bank each tensor will actually occupy
-    // after S_LOAD_ACT applies skip_act_load. DB_EN uses that bank's half.
+    // IFM and OFM come from the elastic multi-bank pool; cfg_act_bank_offset
+    // and cfg_ofm_bank_offset carry half of Partition 0 and Partition 1 depths
+    // in 32-bit words, so {half, 1'b0} gives each partition's active depth.
+    wire [31:0] p0_depth_w = {15'd0, cfg_act_bank_offset, 1'b0};
+    wire [31:0] p1_depth_w = {15'd0, cfg_ofm_bank_offset, 1'b0};
     wire        swap_next = skip_act_load ? ~act_role_swap : 1'b0;
     wire [15:0] ifm_half_now = act_role_swap ? cfg_ofm_bank_offset : cfg_act_bank_offset;
     wire [15:0] ofm_half_now = act_role_swap ? cfg_act_bank_offset : cfg_ofm_bank_offset;
     wire [15:0] ifm_half_chk = swap_next ? cfg_ofm_bank_offset : cfg_act_bank_offset;
     wire [15:0] ofm_half_chk = swap_next ? cfg_act_bank_offset : cfg_ofm_bank_offset;
     wire [31:0] ifm_cap = db_en ? {16'd0, ifm_half_chk}
-                                : (swap_next ? OFM_DEPTH : IFM_DEPTH);
+                                : (swap_next ? p1_depth_w : p0_depth_w);
     wire [31:0] ofm_cap = db_en ? {16'd0, ofm_half_chk}
-                                : (swap_next ? IFM_DEPTH : OFM_DEPTH);
+                                : (swap_next ? p0_depth_w : p1_depth_w);
     wire [15:0] row_ks_cap = cfg_int16 ? (WGT_DEPTH / 32)
                                         : (WGT_DEPTH / 16);
     wire [31:0] row_k_rem = dense_k_elems - {16'd0, wgt_k_start};
@@ -962,7 +964,7 @@ module npu_ctrl #(
         next_tile_ddr_addr  <= 32'd0; \
         cur_tile_ddr_offset <= 32'd0; \
         add_b_reload        <= 1'b0; \
-        next_sram_offset    <= cfg_act_bank_offset; \
+        next_sram_offset    <= 16'd0; \
         tile_y_seq          <= 16'd0; \
         tile_x_seq          <= 16'd0; \
         last_tile_store     <= 1'b0; \
@@ -1020,7 +1022,7 @@ module npu_ctrl #(
                                                     * output_pixel_bytes))
                                             : 32'd0);
                         if (is_add_op)
-                            st_dma_sram_addr <= (db_en && st_bank ? ifm_half_now : 16'd0);
+                            st_dma_sram_addr <= (db_en && st_bank ? ofm_half_now : 16'd0);
                         else
                             st_dma_sram_addr <= cfg_out_base
                                 + (db_en && st_bank ? ofm_half_now : 16'd0)
@@ -1128,7 +1130,7 @@ module npu_ctrl #(
                             state <= S_ERROR;
                         end else if (slice_stream
                                      && (output_sram_base + active_output_words
-                                         > (swap_next ? IFM_DEPTH : OFM_DEPTH))) begin
+                                         > (swap_next ? p0_depth_w : p1_depth_w))) begin
                             hw_error_code <= 4'd5;
                             state <= S_ERROR;
                         // E6: Conv/FC k_depth exceeds 16-bit k_depth register
@@ -1862,7 +1864,7 @@ module npu_ctrl #(
                         // everything else (incl. Concat, which also has
                         // add_b != 0 for its preload) stores from out region.
                         if (is_add_op)
-                            dma_sram_addr <= (db_en && store_bank ? ifm_half_now : 16'd0);
+                            dma_sram_addr <= (db_en && store_bank ? ofm_half_now : 16'd0);
                         else
                             dma_sram_addr <= cfg_out_base
                                 + (db_en && store_bank ? ofm_half_now : 16'd0)
@@ -2303,7 +2305,7 @@ module npu_ctrl #(
                         // Concat has add_b != 0 (preload) but stores from out_base.
                         // DW/Pool stream: output accumulated in the fixed high region.
                         if (is_add_op)
-                            dma_sram_addr <= (db_en && store_bank ? ifm_half_now : 16'd0);
+                            dma_sram_addr <= (db_en && store_bank ? ofm_half_now : 16'd0);
                         else if (slice_stream)
                             dma_sram_addr <= `DW_STREAM_OUT_BASE;
                         else
@@ -2510,8 +2512,8 @@ module npu_ctrl #(
                             ofm_peak_bytes = stage2_out_bytes;
                     end
                     capacity_bad = (wend > WGT_DEPTH) || (pend > PARAM_DEPTH)
-                                 || (ifm_peak_bytes > IFM_DEPTH * 4)
-                                 || (ofm_peak_bytes > OFM_DEPTH * 4);
+                                 || (ifm_peak_bytes > (p0_depth_w << 2))
+                                 || (ofm_peak_bytes > (p1_depth_w << 2));
                     overlap_bad = 1'b0;
                     if (super_load_slot >= 2'd1) begin
                         if (cfg_dma_wgt_size != 0)

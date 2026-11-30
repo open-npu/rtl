@@ -2225,8 +2225,9 @@ module npu_compute #(
                         tile_wait_delay <= 1'b0;
                         if (cfg_op_type == 8'd4 || cfg_op_type == 8'd7) begin
                             // Add/Concat: clip tile dims for new tile, then read
-                            // Re-latch act_base here since this path skips S_TILE_SETUP
+                            // Re-latch act_base and out_base here since this path skips S_TILE_SETUP
                             act_base <= cfg_act_base;
+                            out_base <= cfg_ofm_base;
                             if (cfg_tile_h != 17'd0) begin
                                 out_tile_h <= cfg_tile_h;
                                 out_tile_w <= cfg_tile_w;
@@ -3417,7 +3418,7 @@ module npu_compute #(
                 for (l = 0; l < 64; l = l + 1)
                     w8[8*l +: 8] = obuf[DATA_W*l +: 8];
                 act_wr_en   <= 1'b1;
-                act_wr_addr <= act_base + byte_off[ACT_ADDR_W+1:2];
+                act_wr_addr <= (out_base - cfg_out_base) + byte_off[ACT_ADDR_W+1:2];
                 act_wr_wide <= cfg_int16 ? w16 : w8;
                 act_wr_mask <= 64'hFFFF_FFFF_FFFF_FFFF;
                 state <= S_ADD_NEXT;
@@ -3533,12 +3534,12 @@ module npu_compute #(
                             // Add: flat overwrite at input A region (tile-local)
                             byte_off = cfg_int16 ? ({17'd0, add_tile_elem_cnt} << 1) : {17'd0, add_tile_elem_cnt};
                         end
-                        // Concat writes to output region (cfg_act_base + cfg_out_base),
-                        // Add writes in-place to input A region (cfg_act_base)
+                        // Concat writes to output region (cfg_ofm_base = out_base),
+                        // Add writes to OFM bank half (out_base - cfg_out_base)
                         if (is_concat)
-                            add_wb_addr    <= act_base + cfg_out_base + byte_off[ACT_ADDR_W+1:2];
+                            add_wb_addr    <= out_base + byte_off[ACT_ADDR_W+1:2];
                         else
-                            add_wb_addr    <= act_base + byte_off[ACT_ADDR_W+1:2];
+                            add_wb_addr    <= (out_base - cfg_out_base) + byte_off[ACT_ADDR_W+1:2];
                         add_wb_bytesel <= byte_off[1:0];
                     end
                     add_wb_byte <= ppu_out_data;

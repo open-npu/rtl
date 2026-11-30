@@ -69,8 +69,8 @@ module npu_sram_wide #(
             always @(posedge clk) begin
                 if (a_en) begin
                     for (aw = 0; aw < PORT_A_WORDS; aw = aw + 1)
-                        if (a_we[aw])
-                            mem[a_addr + aw] <= a_wdata[32*aw +: 32];
+                        if (a_we[aw] && ({1'b0, a_addr} + aw[ADDR_W:0] < DEPTH[ADDR_W:0]))
+                            mem[a_addr + aw[ADDR_W-1:0]] <= a_wdata[32*aw +: 32];
                 end
             end
             always @(posedge clk) begin
@@ -86,10 +86,11 @@ module npu_sram_wide #(
     always @(posedge clk) begin
         if (b_en && (b_wmask != {BEAT_W/8{1'b0}})) begin
             for (wb = 0; wb < BEAT_W/32; wb = wb + 1)
-                for (bb = 0; bb < 4; bb = bb + 1)
-                    if (b_wmask[4*wb + bb])
-                        mem[b_addr + wb][8*bb +: 8]
-                            <= b_wdata_wide[32*wb + 8*bb +: 8];
+                if ({1'b0, b_addr} + wb[ADDR_W:0] < DEPTH[ADDR_W:0])
+                    for (bb = 0; bb < 4; bb = bb + 1)
+                        if (b_wmask[4*wb + bb])
+                            mem[b_addr + wb[ADDR_W-1:0]][8*bb +: 8]
+                                <= b_wdata_wide[32*wb + 8*bb +: 8];
         end else if (b_en && b_we)
             mem[b_addr] <= b_wdata;
     end
@@ -97,7 +98,10 @@ module npu_sram_wide #(
     always @(posedge clk) begin
         if (b_en) begin
             for (ii = 0; ii < BEAT_W/32; ii = ii + 1)
-                b_rdata[32*ii +: 32] <= mem[b_addr + ii];
+                if ({1'b0, b_addr} + ii[ADDR_W:0] < DEPTH[ADDR_W:0])
+                    b_rdata[32*ii +: 32] <= mem[b_addr + ii[ADDR_W-1:0]];
+                else
+                    b_rdata[32*ii +: 32] <= 32'd0;
         end
     end
 

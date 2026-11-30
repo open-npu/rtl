@@ -258,9 +258,9 @@ async def program_layer(wb, meta):
     if 'pool_cfg' in meta:
         await wb.write(0x060, meta['pool_cfg'])    # POOL_CFG
 
-    # DMA control: DB_EN bit[0], fusion bits[1:3], per_tile_store bit[4] from sched_ctrl
-    sched = meta.get('sched_ctrl', 0)
-    await wb.write(0x118, sched)                   # DMA_CTRL: DB_EN[0]+fusion[1:3]+PTS[4]
+    # DMA control: DB_EN bit[0], fusion bits[1:3], per_tile_store bit[4], ifm_banks bits[11:8]
+    sched = meta.get('sched_ctrl', 0) | ((meta.get('ifm_banks', 0) & 0xF) << 8)
+    await wb.write(0x118, sched)                   # DMA_CTRL
 
     # Per-tile store configuration (2D DMA for NHWC DDR layout)
     if meta.get('store_mode', 0):
@@ -3544,3 +3544,154 @@ async def test_irq_e2e(dut):
     assert ok, detail
 
     dut._log.info("[IRQ E2E] PASSED — IRQ-driven completion + W1C + bit-exact!")
+
+
+@cocotb.test()
+async def test_e2e_elastic_act_pool_splits(dut):
+    """Verify 5x16KB elastic IFM/OFM pool splits (4:1=64K/16K and 1:4=16K/64K) on npu_top."""
+    from wgt_layout import K_MAJOR, conv_blob, words_from_bytes
+
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset(dut)
+
+    wb = WbSlave(dut, dut.clk)
+    mem = WbMasterMem(dut, dut.clk)
+    cocotb.start_soon(mem.run())
+
+    rng = np.random.default_rng(20261130)
+
+    # ─── Case 1: 56 KB IFM -> 14 KB OFM Conv 2x2 s2 (needs 4:1 = 64KB IFM + 16KB OFM) ───
+    in_h, in_w, in_c, out_c = 28, 32, 64, 64   # 56 KB IFM (> 32KB!) -> 14 KB OFM (<= 16KB!)
+    out_h, out_w = 14, 16
+    x1 = rng.integers(-60, 60, size=(in_h, in_w, in_c), dtype=np.int8)
+    w1 = np.zeros((out_c, 2, 2, in_c), dtype=np.int8)
+    for oc in range(out_c):
+        w1[oc, 0, 0, oc] = 1
+        w1[oc, 1, 1, (oc + 7) % in_c] = 1
+    y1 = np.clip(
+        x1[0::2, 0::2, :].astype(np.int32)
+        + x1[1::2, 1::2, (np.arange(out_c) + 7) % in_c].astype(np.int32),
+        -128, 127,
+    ).astype(np.int8)
+    in1_words = np.frombuffer(x1.tobytes(), dtype=np.uint32)
+    wgt1_w = words_from_bytes(conv_blob(w1, out_c, 2 * 2 * in_c, K_MAJOR))
+    prm1_w = np.zeros(out_c * 4, dtype=np.uint32)
+    exp1_w = np.frombuffer(y1.tobytes(), dtype=np.uint32)
+
+    mem.populate(0x3010_0000, in1_words)
+    mem.populate(0x3012_0000, wgt1_w)
+    mem.populate(0x3014_0000, prm1_w)
+
+    await wb.write(0x040, 0)  # OP_CONV2D, INT8
+    await wb.write(0x044, (in_h << 16) | in_w)
+    await wb.write(0x048, in_c)
+    await wb.write(0x04C, (out_h << 16) | out_w)
+    await wb.write(0x050, out_c)
+    await wb.write(0x054, (2 << 8) | 2)
+    await wb.write(0x058, (2 << 8) | 2)
+    await wb.write(0x05C, 0)
+    await wb.write(0x070, 0)
+    await wb.write(0x074, 0x0001_0001)
+    await wb.write(0x078, 0)
+    await wb.write(0x100, 0x3010_0000)
+    await wb.write(0x104, 0x3020_0000)
+    await wb.write(0x108, 0x3012_0000)
+    await wb.write(0x10C, 0x3014_0000)
+    await wb.write(0x128, len(in1_words) * 4)
+    await wb.write(0x12C, len(wgt1_w) * 4)
+    await wb.write(0x130, len(exp1_w) * 4)
+    await wb.write(0x148, 0)
+    await wb.write(0x14C, 1)  # K-major 64-lane row
+    await wb.write(0x180, 3)  # PPU passthrough
+    await wb.write(0x188, out_c)
+    await wb.write(0x18C, 127)
+
+    # Default 2:3 (32KB IFM + 48KB OFM) must reject 56 KB IFM with E4
+    await wb.write(0x118, 0)
+    await wb.write(0x00C, 0x7)
+    await wb.write(0x000, 0x1)
+    for _ in range(20):
+        await RisingEdge(dut.clk)
+    irq_st = await wb.read(0x00C)
+    err_code = await wb.read(0x010)
+    assert (irq_st & 0x2) != 0 and err_code == 4, \
+        f"Expected E4 under default 32KB IFM, got irq=0x{irq_st:X} err={err_code}"
+    await wb.write(0x000, 0x4)
+    await wb.write(0x00C, 0x7)
+
+    # Set ifm_banks=4 (64KB IFM + 16KB OFM) -> runs untiled in 1 shot!
+    await wb.write(0x118, 4 << 8)
+    ok1 = await run_layer_and_wait(wb, dut, timeout=200000)
+    assert ok1, "4:1 (64K/16K) Conv2x2s2 failed to complete"
+    got1_w = np.array([mem.mem.get(0x3020_0000 + 4 * i, 0) for i in range(len(exp1_w))], dtype=np.uint32)
+    assert np.array_equal(got1_w, exp1_w), \
+        f"4:1 (64K/16K) Conv mismatch: diff words={int(np.sum(got1_w != exp1_w))}"
+
+    # ─── Case 2: 14 KB IFM -> 56 KB OFM Conv 1x1 expand (needs 1:4 = 16KB IFM + 64KB OFM) ───
+    in2_h, in2_w, in2_c, out2_c = 14, 16, 64, 256  # 14 KB IFM (<= 16KB!) -> 56 KB OFM (> 48KB, <= 64KB!)
+    x2 = rng.integers(-60, 60, size=(in2_h, in2_w, in2_c), dtype=np.int8)
+    w2 = np.zeros((out2_c, 1, 1, in2_c), dtype=np.int8)
+    for oc in range(out2_c):
+        w2[oc, 0, 0, oc % in2_c] = 1
+        w2[oc, 0, 0, (oc * 3 + 5) % in2_c] += 1
+    y2 = np.clip(
+        np.einsum("hwc,oc->hwo", x2.astype(np.int32), w2[:, 0, 0, :].astype(np.int32)),
+        -128, 127,
+    ).astype(np.int8)
+    in2_words = np.frombuffer(x2.tobytes(), dtype=np.uint32)
+    wgt2_w = words_from_bytes(conv_blob(w2, out2_c, in2_c, K_MAJOR))
+    prm2_w = np.zeros(out2_c * 4, dtype=np.uint32)
+    exp2_w = np.frombuffer(y2.tobytes(), dtype=np.uint32)
+
+    mem.populate(0x3030_0000, in2_words)
+    mem.populate(0x3032_0000, wgt2_w)
+    mem.populate(0x3034_0000, prm2_w)
+
+    await wb.write(0x000, 0x4)
+    await wb.write(0x00C, 0x7)
+    await wb.write(0x040, 0)  # OP_CONV2D, INT8
+    await wb.write(0x044, (in2_h << 16) | in2_w)
+    await wb.write(0x048, in2_c)
+    await wb.write(0x04C, (in2_h << 16) | in2_w)
+    await wb.write(0x050, out2_c)
+    await wb.write(0x054, (1 << 8) | 1)
+    await wb.write(0x058, (1 << 8) | 1)
+    await wb.write(0x05C, 0)
+    await wb.write(0x070, 0)
+    await wb.write(0x074, 0x0001_0001)
+    await wb.write(0x078, 0)
+    await wb.write(0x100, 0x3030_0000)
+    await wb.write(0x104, 0x3040_0000)
+    await wb.write(0x108, 0x3032_0000)
+    await wb.write(0x10C, 0x3034_0000)
+    await wb.write(0x128, len(in2_words) * 4)
+    await wb.write(0x12C, len(wgt2_w) * 4)
+    await wb.write(0x130, len(exp2_w) * 4)
+    await wb.write(0x148, 0)
+    await wb.write(0x14C, 1)
+    await wb.write(0x180, 3)
+    await wb.write(0x188, out2_c)
+    await wb.write(0x18C, 127)
+
+    # Default 2:3 (32KB IFM + 48KB OFM) must reject 56 KB OFM with E5
+    await wb.write(0x118, 0)
+    await wb.write(0x000, 0x1)
+    for _ in range(20):
+        await RisingEdge(dut.clk)
+    irq_st2 = await wb.read(0x00C)
+    err_code2 = await wb.read(0x010)
+    assert (irq_st2 & 0x2) != 0 and err_code2 == 5, \
+        f"Expected E5 under default 48KB OFM, got irq=0x{irq_st2:X} err={err_code2}"
+    await wb.write(0x000, 0x4)
+    await wb.write(0x00C, 0x7)
+
+    # Set ifm_banks=1 (16KB IFM + 64KB OFM) -> runs untiled in 1 shot!
+    await wb.write(0x118, 1 << 8)
+    ok2 = await run_layer_and_wait(wb, dut, timeout=200000)
+    assert ok2, "1:4 (16K/64K) Conv1x1 failed to complete"
+    got2_w = np.array([mem.mem.get(0x3040_0000 + 4 * i, 0) for i in range(len(exp2_w))], dtype=np.uint32)
+    assert np.array_equal(got2_w, exp2_w), \
+        f"1:4 (16K/64K) Conv1x1 mismatch: diff words={int(np.sum(got2_w != exp2_w))}"
+
+    dut._log.info("[ELASTIC POOL E2E] PASSED — both 64K:16K and 16K:64K untiled 56KB Conv layers bit-exact!")
+
