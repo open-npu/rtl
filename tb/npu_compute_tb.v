@@ -183,6 +183,7 @@ module npu_compute_tb #(
         .cfg_act_base(cfg_act_base), .cfg_out_base(cfg_out_base),
         .cfg_ofm_base(cfg_act_base + cfg_out_base),
         .cfg_wgt_base({WGT_ADDR_W{1'b0}}),
+        .cfg_wgt_depth(32'd0),
         .cfg_param_base({PARAM_ADDR_W{1'b0}}),
         .cfg_pool_cfg(32'd0), .cfg_resize_cfg(32'd0),
         .cfg_concat_cfg(32'd0),

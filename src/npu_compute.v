@@ -94,6 +94,7 @@ module npu_compute #(
     input  wire [ACT_ADDR_W-1:0]        cfg_out_base,   // CSR output offset inside the OFM bank
     input  wire [ACT_ADDR_W-1:0]        cfg_ofm_base,   // OFM write base, including the DB half
     input  wire [WGT_ADDR_W-1:0]        cfg_wgt_base,   // descriptor-local weight SRAM word base
+    input  wire [31:0]                  cfg_wgt_depth,  // Dynamic weight partition depth (words; 0 = WGT_DEPTH_W)
     input  wire [PARAM_ADDR_W-1:0]      cfg_param_base, // selected parameter ping/pong bank
     input  wire [31:0]                  cfg_pool_cfg,   // Pooling config register
     input  wire [31:0]                  cfg_resize_cfg, // Resize config register
@@ -298,7 +299,7 @@ module npu_compute #(
     reg [15:0] out_tile_h, out_tile_w;
 
     localparam SRAM_B_W     = `SRAM_B_WIDTH;
-    reg [15:0]                   wgt_word_addr;    // current SRAM address
+    reg [WGT_ADDR_W-1:0]         wgt_word_addr;    // current SRAM address
 
     // Shared activation-read state for pooling, add, and resize.
     reg        act_read_issued;
@@ -523,10 +524,12 @@ module npu_compute #(
                            ? ({8'd0, cfg_kernel_h} * {8'd0, cfg_kernel_w})
                            : k_depth_cfg;
     // Pick the widest power-of-two output-channel group whose complete K
-    // vector fits the 80KB weight SRAM. Narrow groups use the otherwise idle
-    // row lanes for more output pixels.
+    // vector fits the active weight partition. Narrow groups use the otherwise
+    // idle row lanes for more output pixels.
+    wire [31:0] eff_wgt_depth = (cfg_wgt_depth != 32'd0) ? cfg_wgt_depth : `WGT_DEPTH_W;
+    wire [31:0] eff_wgt_bytes = eff_wgt_depth << 2;
     wire        wgt_half_cap = cfg_wgt_per_oc[30] && !cfg_wgt_per_oc[31];
-    wire [31:0] wgt_cap_bytes = wgt_half_cap ? (`WEIGHT_BUF_SIZE >> 1) : `WEIGHT_BUF_SIZE;
+    wire [31:0] wgt_cap_bytes = wgt_half_cap ? (eff_wgt_bytes >> 1) : eff_wgt_bytes;
     wire [31:0] row_one_oc_bytes = k_depth_cfg << (cfg_int16 ? 1 : 0);
     wire [6:0]  row_dense_grp =
         ((row_one_oc_bytes << 6) <= wgt_cap_bytes) ? 7'd64 :
@@ -550,8 +553,8 @@ module npu_compute #(
     wire [2:0]  row_group_sh = (cfg_op_type == 8'd1 || row_kslice)
                               ? 3'd6 : row_dense_sh;
     wire [15:0] row_ks_cap = cfg_int16
-                           ? (`WGT_DEPTH_W / 32)
-                           : (`WGT_DEPTH_W / 16);
+                           ? eff_wgt_depth[20:5]
+                           : eff_wgt_depth[19:4];
     assign wgt_k_start = row_ks0;
     // FC is the same dot product as 1x1 conv. Its input vector may be longer
     // than one abuf bank; the row then slices that vector and accumulates.
@@ -1572,11 +1575,15 @@ module npu_compute #(
                 if (cfg_wgt_per_oc != 0)
                     wgt_base <= cfg_wgt_base;
                 else if (cfg_int16)
+                    // 32-bit product: a 16-bit context wraps once a resident
+                    // group base reaches 64KB (oc_group * 64 * k_depth).
                     wgt_base <= cfg_wgt_base
-                              + ((oc_group * ARRAY_SIZE_16 * k_depth) >> 1);
+                              + (({16'd0, oc_group} * {16'd0, ARRAY_SIZE_16}
+                                  * {16'd0, k_depth}) >> 1);
                 else
                     wgt_base <= cfg_wgt_base
-                              + ((oc_group * ARRAY_SIZE_16 * k_depth) >> 2);
+                              + (({16'd0, oc_group} * {16'd0, ARRAY_SIZE_16}
+                                  * {16'd0, k_depth}) >> 2);
                 // Param base: 4 words per channel, ARRAY_SIZE channels per group.
                 // When per-oc PARAM reload is active (weights reload per oc_group
                 // AND out_c exceeds the param SRAM capacity of SPAD_KB*16/4
@@ -1735,12 +1742,12 @@ module npu_compute #(
                             wgt_base <= cfg_wgt_base;
                         else if (cfg_int16)
                             wgt_base <= cfg_wgt_base
-                                      + ((oc_group * {9'd0, row_group_ch}
-                                          * k_depth) >> 1);
+                                      + (({16'd0, oc_group} * {25'd0, row_group_ch}
+                                          * {16'd0, k_depth}) >> 1);
                         else
                             wgt_base <= cfg_wgt_base
-                                      + ((oc_group * {9'd0, row_group_ch}
-                                          * k_depth) >> 2);
+                                      + (({16'd0, oc_group} * {25'd0, row_group_ch}
+                                          * {16'd0, k_depth}) >> 2);
                     end
                     // Reloaded params sit at SRAM[0]. Resident params are
                     // addressed by the 64-channel group.
@@ -2280,18 +2287,18 @@ module npu_compute #(
                     // Phase 0: setup
                     dw_kernel_size <= {4'd0, cfg_kernel_h[4:0]} * {4'd0, cfg_kernel_w[4:0]};
                     begin : dw_wgt_addr_setup
-                        reg [15:0] wgt_elem_start;
-                        reg [15:0] wgt_byte_start;
+                        reg [31:0] wgt_elem_start;
+                        reg [31:0] wgt_byte_start;
                         if (dw_stream)
-                            wgt_elem_start = (dw_ch_base + {11'd0, dw_ch_idx[4:0]} - dw_grp_base)
-                                           * {11'd0, cfg_kernel_h[4:0]}
-                                           * {11'd0, cfg_kernel_w[4:0]};
+                            wgt_elem_start = {16'd0, dw_ch_base + {11'd0, dw_ch_idx[4:0]} - dw_grp_base}
+                                           * {27'd0, cfg_kernel_h[4:0]}
+                                           * {27'd0, cfg_kernel_w[4:0]};
                         else
-                            wgt_elem_start = (dw_ch_base + {11'd0, dw_ch_idx[4:0]})
-                                           * {11'd0, cfg_kernel_h[4:0]}
-                                           * {11'd0, cfg_kernel_w[4:0]};
+                            wgt_elem_start = {16'd0, dw_ch_base + {11'd0, dw_ch_idx[4:0]}}
+                                           * {27'd0, cfg_kernel_h[4:0]}
+                                           * {27'd0, cfg_kernel_w[4:0]};
                         wgt_byte_start = cfg_int16 ? (wgt_elem_start << 1) : wgt_elem_start;
-                        wgt_word_addr <= {7'd0, wgt_base} + wgt_byte_start[15:2];
+                        wgt_word_addr <= wgt_base + wgt_byte_start[WGT_ADDR_W+1:2];
                         dw_wgt_bsel_base <= wgt_byte_start[1:0];
                     end
                     dw_init_phase <= 2'd1;

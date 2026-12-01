@@ -63,7 +63,8 @@ module ctrl_addr_tb;
         .dma_row_len(dummy_row_len), .dma_row_count(dummy_row_count),
         .dma_src_row_len(dummy_src_row_len), .dma_out_stride(dummy_out_stride),
         .ping_pong_flag(), .db_prefetch_done(), .tile_done(1'b0),
-        .cfg_act_bank_offset(16'd6144),
+        .cfg_act_bank_offset(16'd6144), .cfg_ofm_bank_offset(16'd6144),
+        .cfg_wgt_depth(32'd0),
         .ctrl_auto_next(1'b0), .cfg_layer_count(8'd1)
     );
 

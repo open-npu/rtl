@@ -112,6 +112,7 @@ module npu_ctrl_super_tb;
         .dma_src_row_len(), .dma_out_stride(), .ping_pong_flag(),
         .db_prefetch_done(), .ctrl_store_phase(), .tile_done(1'b0),
         .cfg_act_bank_offset(16'd4096), .cfg_ofm_bank_offset(16'd6144),
+        .cfg_wgt_depth(32'd0),
         .ctrl_auto_next(1'b0), .cfg_layer_count(8'd0)
     );
 

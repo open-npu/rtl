@@ -65,6 +65,7 @@ async def init_dut(dut):
     dut.tile_done.value = 0
     dut.cfg_act_bank_offset.value = 6144
     dut.cfg_ofm_bank_offset.value = 6144
+    dut.cfg_wgt_depth.value = 0
     dut.cfg_wgt_layout.value = 1
     dut.cfg_wgt_sram_base.value = 0
     dut.cfg_param_sram_base.value = 0

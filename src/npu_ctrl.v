@@ -156,6 +156,7 @@ module npu_ctrl #(
     input  wire         tile_done,           // Compute finished a non-final tile
     input  wire [15:0]  cfg_act_bank_offset, // IFM half, words
     input  wire [15:0]  cfg_ofm_bank_offset, // OFM half, words
+    input  wire [31:0]  cfg_wgt_depth,       // Dynamic weight partition depth (words; 0 = WGT_DEPTH)
 
     // ─── Auto-Restart Interface ───
     input  wire         ctrl_auto_next,      // AUTO_NEXT latch from CSR
@@ -259,7 +260,8 @@ module npu_ctrl #(
                              && (cfg_tile_w == 0);
 
     // Weight words = wgt_size / 4 (32-bit to handle large models)
-    localparam [15:0] WGT_HALF = WGT_DEPTH / 2;
+    wire [31:0] eff_wgt_depth = (cfg_wgt_depth != 32'd0) ? cfg_wgt_depth : WGT_DEPTH;
+    wire [15:0] eff_wgt_half  = eff_wgt_depth[16:1];
     wire [31:0] wgt_words = cfg_dma_wgt_size >> 2;
     wire        wgt_k_slice = cfg_wgt_layout && cfg_dma_wgt_per_oc[31]
                             && (cfg_layer_mode[3:0] == 4'd0
@@ -272,7 +274,7 @@ module npu_ctrl #(
                                * {24'd0, cfg_kernel_w}
                                * {16'd0, cfg_in_c};
     wire [31:0] dense_k_bytes = dense_k_elems << (cfg_int16 ? 1 : 0);
-    wire [31:0] wgt_capacity_bytes = wgt_half_cap ? (WGT_DEPTH << 1) : (WGT_DEPTH << 2);
+    wire [31:0] wgt_capacity_bytes = wgt_half_cap ? (eff_wgt_depth << 1) : (eff_wgt_depth << 2);
     wire [6:0] row_dense_grp =
         ((dense_k_bytes << 6) <= wgt_capacity_bytes) ? 7'd64 :
         ((dense_k_bytes << 5) <= wgt_capacity_bytes) ? 7'd32 :
@@ -327,8 +329,8 @@ module npu_ctrl #(
                                 : (swap_next ? p1_depth_w : p0_depth_w);
     wire [31:0] ofm_cap = db_en ? {16'd0, ofm_half_chk}
                                 : (swap_next ? p0_depth_w : p1_depth_w);
-    wire [15:0] row_ks_cap = cfg_int16 ? (WGT_DEPTH / 32)
-                                        : (WGT_DEPTH / 16);
+    wire [15:0] row_ks_cap = cfg_int16 ? eff_wgt_depth[20:5]
+                                        : eff_wgt_depth[19:4];
     wire [31:0] row_k_rem = dense_k_elems - {16'd0, wgt_k_start};
     wire [15:0] row_ks_len = (row_k_rem > {16'd0, row_ks_cap})
                            ? row_ks_cap : row_k_rem[15:0];
@@ -855,10 +857,10 @@ module npu_ctrl #(
                   && ((cfg_layer_mode[3:0] == 4'd0) || (cfg_layer_mode[3:0] == 4'd2))
                   && (cfg_wgt_sram_base == 32'd0)
                   && (wgt_group_stride != 32'd0)
-                  && (wgt_group_stride <= {16'd0, WGT_HALF})
+                  && (wgt_group_stride <= {16'd0, eff_wgt_half})
                   && ({9'd0, row_ctrl_group} < cfg_out_c)
                   && (st_dma_en || !per_tile_store_en);
-    assign compute_wgt_base = wgt_pp_en ? (wgt_ping_pong ? WGT_HALF : 16'd0)
+    assign compute_wgt_base = wgt_pp_en ? (wgt_ping_pong ? eff_wgt_half : 16'd0)
                                         : cfg_wgt_sram_base[15:0];
     wire [15:0] next_oc_grp = cur_oc_grp + 16'd1;
     wire [31:0] next_oc_base_ch32 = {16'd0, next_oc_grp} * {25'd0, row_ctrl_group};
@@ -1146,7 +1148,7 @@ module npu_ctrl #(
                         // E8/E9: initial weight/parameter DMA ranges must fit
                         //        their real SRAM depths.
                         end else if (cfg_wgt_sram_base
-                                     + initial_wgt_words > WGT_DEPTH) begin
+                                     + initial_wgt_words > eff_wgt_depth) begin
                             hw_error_code <= 4'd8;
                             state <= S_ERROR;
                         end else if (effective_param_base
@@ -1667,7 +1669,7 @@ module npu_ctrl #(
                             dma_sram_sel    <= 2'd0;
                             dma_ext_addr    <= cfg_dma_wgt_addr
                                              + {16'd0, next_oc_grp} * wgt_group_stride * 4;
-                            dma_sram_addr   <= (~wgt_ping_pong) ? WGT_HALF : 16'd0;
+                            dma_sram_addr   <= (~wgt_ping_pong) ? eff_wgt_half : 16'd0;
                             dma_xfer_len    <= (cfg_wgt_layout && row_param_grp)
                                              ? next_wgt_words[15:0]
                                              : wgt_group_stride[15:0];
@@ -2057,7 +2059,7 @@ module npu_ctrl #(
                                   * (cfg_int16 ? 32'd2 : 32'd1))
                                : 32'd0);
                         dma_sram_addr <= wgt_pp_en
-                                       ? ((~wgt_ping_pong) ? WGT_HALF : 16'd0)
+                                       ? ((~wgt_ping_pong) ? eff_wgt_half : 16'd0)
                                        : cfg_wgt_sram_base[15:0];
                         dma_xfer_len  <= wgt_k_slice ? row_slice_words[15:0]
                                        : (cfg_wgt_layout && row_param_grp)
@@ -2511,7 +2513,7 @@ module npu_ctrl #(
                         if (stage2_out_bytes > ofm_peak_bytes)
                             ofm_peak_bytes = stage2_out_bytes;
                     end
-                    capacity_bad = (wend > WGT_DEPTH) || (pend > PARAM_DEPTH)
+                    capacity_bad = (wend > eff_wgt_depth) || (pend > PARAM_DEPTH)
                                  || (ifm_peak_bytes > (p0_depth_w << 2))
                                  || (ofm_peak_bytes > (p1_depth_w << 2));
                     overlap_bad = 1'b0;
