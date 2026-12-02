@@ -342,7 +342,9 @@ module npu_top #(
                    || (compute_state == 7'd78)   // S_ADD_VEC_WAIT
                    || (compute_state == 7'd79)   // S_ADD_VEC_WB
                    || (compute_state == 7'd84)   // S_POOL_VEC_WAIT
-                   || (compute_state == 7'd85);  // S_POOL_VEC_WB
+                   || (compute_state == 7'd85)   // S_POOL_VEC_WB
+                   || (compute_state == 7'd91)   // S_RSZ_VEC_WAIT
+                   || (compute_state == 7'd92);  // S_RSZ_VEC_WB
     wire st_is_pool = (compute_state == 7'd81)   // S_POOL_VEC_READ
                    || (compute_state == 7'd82)   // S_POOL_VEC_ACC
                    || (compute_state == 7'd87)   // S_POOL_VEC_DIV
@@ -357,7 +359,9 @@ module npu_top #(
                    || (compute_state == 7'd44);  // S_ADD_COMPUTE
     wire st_is_rsz  = (compute_state >= 7'd49 && compute_state <= 7'd61)
                    || (compute_state == 7'd64)
-                   || (compute_state == 7'd65);
+                   || (compute_state == 7'd65)
+                   || (compute_state == 7'd89)   // S_RSZ_VEC_READ
+                   || (compute_state == 7'd90);  // S_RSZ_VEC_PPU
     wire st_is_cfg  = (compute_state == 7'd1)    // S_TILE_SETUP
                    || (compute_state == 7'd2)    // S_OC_SETUP
                    || (compute_state == 7'd16)   // S_OC_NEXT
@@ -373,7 +377,8 @@ module npu_top #(
                    || (compute_state == 7'd48)   // S_ADD_NEXT
                    || (compute_state == 7'd73)   // S_ROW_GRP
                    || (compute_state == 7'd80)   // S_POOL_VEC_PARAM
-                   || (compute_state == 7'd86);  // S_POOL_VEC_NEXT
+                   || (compute_state == 7'd86)   // S_POOL_VEC_NEXT
+                   || (compute_state == 7'd88);  // S_RSZ_VEC_PARAM
     wire st_active  = compute_active;
     wire st_cls     = st_is_mac | st_is_wait | st_is_wb | st_is_pool
                     | st_is_add | st_is_rsz | st_is_cfg;

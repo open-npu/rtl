@@ -7,7 +7,7 @@ Hardware implementation of the Open-NPU neural network accelerator in synthesiza
 ## Architecture
 
 - **64-lane INT8/INT16 MAC Row** — K-major dense convolution, fully connected, and unified depthwise execution (sharing `wrow` weight banks and `racc` accumulators)
-- **8-lane Time-Multiplexed Post-Processing Bank** — per-channel requantization (bias → multiply → shift → zp → clamp → ReLU/ReLU6)
+- **16-lane Time-Multiplexed Post-Processing Bank + Shadow Accumulator** — background zero-bubble per-channel requantization (bias → multiply → shift → zp → clamp → ReLU/ReLU6) overlapped with 64-lane MAC execution
 - **Compute Micro-Sequencer** — handles tiling, OC grouping, inverted-residual super-blocks, and weight/activation streaming
 - **Wishbone CSR Register File** — configuration, status, and 4-slot Super-Block descriptor interface
 - **Parameterized Dual-Channel DMA (`32 / 64 / 128-bit`, `Wishbone-B4` or `AXI4`)** — decoupled Load/Store engines with arbitrary 4B-aligned byte masking, 1D/2D strided transfers, and optional synthesizable AXI4 `INCR` burst bridge (`npu_wb_to_axi4.v`)
@@ -19,7 +19,7 @@ src/            Verilog source modules
   npu_top.v         Top-level integration (IFM/OFM/WGT/PARAM 4-bank SRAM + dual DMA)
   npu_compute.v     Compute micro-sequencer (Row/DW/Pool/Add/Resize)
   npu_ppu.v         Post-processing lane pipeline
-  npu_ppu_bank.v    8-lane post-processing bank
+  npu_ppu_bank.v    16-lane post-processing bank
   npu_sram.v        Dual-port synchronous SRAM (parameterized 32/64/128-bit Port A)
   npu_sram_wide.v   512-bit compute-port SRAM (IFM / OFM / WGT)
   npu_csr.v         CSR register file (Wishbone)

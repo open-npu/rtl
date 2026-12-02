@@ -7,7 +7,7 @@ Open-NPU 神经网络加速器的可综合 Verilog 硬件实现。
 ## 架构
 
 - **64 路 INT8/INT16 MAC 行引擎** — 统一承载 K-major 普通卷积、全连接与深度卷积（复用 `wrow` 权重库与 `racc` 累加器）
-- **8 路分时复用后处理单元组** — per-channel 重量化（bias → 乘 → 移位 → zp → clamp → ReLU/ReLU6）
+- **16 路后处理单元组 + 影子累加器后台排空** — per-channel 重量化（bias → 乘 → 移位 → zp → clamp → ReLU/ReLU6）与前台 64 路 MAC 计算零气泡重叠执行
 - **计算微序列器** — 自动 tiling、OC 分组、跨层 Super-Block 融合与权重/激活流式传输
 - **Wishbone CSR 寄存器组** — 配置、状态与 4 槽 Super-Block 描述符接口
 - **参数化双通道 DMA（`32 / 64 / 128-bit`，`Wishbone-B4` 或 `AXI4`）** — 读写解耦突发引擎，原生支持任意 4B 对齐首尾掩码、1D/2D strided 传输及可选可综合 AXI4 `INCR` 突发桥（`npu_wb_to_axi4.v`）
@@ -19,7 +19,7 @@ src/            Verilog 源码
   npu_top.v         顶层集成（IFM/OFM/WGT/PARAM 四库 SRAM + 读写双通道 DMA）
   npu_compute.v     计算微序列器（Row/DW/Pool/Add/Resize）
   npu_ppu.v         单路后处理流水线
-  npu_ppu_bank.v    8 路分时复用后处理单元组
+  npu_ppu_bank.v    16 路分时复用后处理单元组
   npu_sram.v        双端口同步 SRAM（参数化 32/64/128-bit Port A）
   npu_sram_wide.v   512 位计算端口 SRAM（IFM / OFM / WGT）
   npu_csr.v         CSR 寄存器组（Wishbone）

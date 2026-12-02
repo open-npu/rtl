@@ -98,7 +98,7 @@
 `define SRAM_B_WORDS   (`SRAM_B_WIDTH / 32)
 `define MAC_LANES      64
 `ifndef PPU_LANES
-`define PPU_LANES      8
+`define PPU_LANES      16
 `endif
 
 // ─── Register map base addresses ───
