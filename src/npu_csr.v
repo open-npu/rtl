@@ -139,7 +139,52 @@ module npu_csr #(
     output wire [DATA_W-1:0]   reg_post_act_cfg,
     output wire [DATA_W-1:0]   reg_post_add_param_addr,
     output wire [DATA_W-1:0]   reg_post_add_input_addr,
-    output wire [DATA_W-1:0]   reg_post_add_stride
+    output wire [DATA_W-1:0]   reg_post_add_stride,
+
+    // ─── Offline Precomputed Geometry / Stride / Scale Outputs ───
+    output wire [DATA_W-1:0]   reg_kernel_eff,
+    output wire [DATA_W-1:0]   reg_kernel_vol,
+    output wire [DATA_W-1:0]   reg_k_depth,
+    output wire [DATA_W-1:0]   reg_in_hw_elems,
+    output wire [DATA_W-1:0]   reg_in_total_words,
+    output wire [DATA_W-1:0]   reg_tile_tail_hw,
+    output wire [DATA_W-1:0]   reg_tile_vol_00,
+    output wire [DATA_W-1:0]   reg_tile_vol_01,
+    output wire [DATA_W-1:0]   reg_tile_vol_10,
+    output wire [DATA_W-1:0]   reg_tile_vol_11,
+    output wire [DATA_W-1:0]   reg_ctrl_load_cfg,
+    output wire [DATA_W-1:0]   reg_ctrl_2d_xfer_0,
+    output wire [DATA_W-1:0]   reg_ctrl_2d_xfer_1,
+    output wire [DATA_W-1:0]   reg_ctrl_in_stride_b,
+    output wire [DATA_W-1:0]   reg_ctrl_out_stride_b,
+    output wire [DATA_W-1:0]   reg_ctrl_in_first_y,
+    output wire [DATA_W-1:0]   reg_ctrl_in_step_y,
+    output wire [DATA_W-1:0]   reg_ctrl_in_first_x,
+    output wire [DATA_W-1:0]   reg_ctrl_in_step_x,
+    output wire [DATA_W-1:0]   reg_ctrl_out_step_y,
+    output wire [DATA_W-1:0]   reg_ctrl_out_step_x,
+    output wire [DATA_W-1:0]   reg_ctrl_out_row_w,
+    output wire [DATA_W-1:0]   reg_ctrl_out_xfer_0,
+    output wire [DATA_W-1:0]   reg_ctrl_out_xfer_1,
+    output wire [DATA_W-1:0]   reg_ctrl_last_wgt_w,
+    output wire [DATA_W-1:0]   reg_ctrl_gm_xfer,
+    output wire [DATA_W-1:0]   reg_pool_recip,
+    output wire [DATA_W-1:0]   reg_rsz_scale_h_lo,
+    output wire [DATA_W-1:0]   reg_rsz_scale_h_hi,
+    output wire [DATA_W-1:0]   reg_rsz_scale_w_lo,
+    output wire [DATA_W-1:0]   reg_rsz_scale_w_hi,
+    output wire [DATA_W-1:0]   reg_rsz_tstep_h_lo,
+    output wire [DATA_W-1:0]   reg_rsz_tstep_h_hi,
+    output wire [DATA_W-1:0]   reg_rsz_tstep_w_lo,
+    output wire [DATA_W-1:0]   reg_rsz_tstep_w_hi,
+    output wire [DATA_W-1:0]   reg_rsz_cstep_h_lo,
+    output wire [DATA_W-1:0]   reg_rsz_cstep_h_hi,
+    output wire [DATA_W-1:0]   reg_rsz_cstep_w_lo,
+    output wire [DATA_W-1:0]   reg_rsz_cstep_w_hi,
+    output wire [DATA_W-1:0]   reg_super_in_xfer_0,
+    output wire [DATA_W-1:0]   reg_super_in_xfer_1,
+    output wire [DATA_W-1:0]   reg_super_in_row_w,
+    output wire [DATA_W-1:0]   reg_super_in_col_w
 );
 
     // ─── Internal address decoding ───
@@ -207,7 +252,12 @@ module npu_csr #(
                             && r_super_ctrl[0];
     // 0x400-0x4FF: selected descriptor window (44 implemented words, 4 slots).
     // Slots 0..2 hold Conv1x1 -> DW3x3 -> Conv1x1; slot 3 holds optional residual Add.
-    reg [DATA_W-1:0] r_super_desc [0:3][0:43];
+    // Split into four 1D slot banks so synthesis uses a 4:1 slot mux instead
+    // of multiplying the slot index by non-power-of-two stride 44 on every port.
+    reg [DATA_W-1:0] r_super_desc0 [0:43];
+    reg [DATA_W-1:0] r_super_desc1 [0:43];
+    reg [DATA_W-1:0] r_super_desc2 [0:43];
+    reg [DATA_W-1:0] r_super_desc3 [0:43];
 
     // ─── Group 3: Post-Processing Configuration ───
     reg [DATA_W-1:0] r_post_ctrl;     // 0x180
@@ -218,6 +268,51 @@ module npu_csr #(
     // r_dma_add_param serves as POST_ADD_PARAM_ADDR (0x194) — dual-mapped
     // r_dma_add_b_addr serves as POST_ADD_INPUT_ADDR (0x198) — dual-mapped
     reg [DATA_W-1:0] r_post_add_stride; // 0x19C
+
+    // ─── Offline Precomputed Geometry / Stride / Scale Registers ───
+    reg [DATA_W-1:0] r_kernel_eff;      // 0x07C: [31:16]=kw_eff, [15:0]=kh_eff
+    reg [DATA_W-1:0] r_kernel_vol;      // 0x080: [31:16]=pad_left_words, [15:0]=ntap
+    reg [DATA_W-1:0] r_k_depth;         // 0x084: kh * kw * in_c
+    reg [DATA_W-1:0] r_in_hw_elems;     // 0x088: in_h * in_w
+    reg [DATA_W-1:0] r_in_total_words;  // 0x08C: (in_h * in_w * in_c * eb) >> 2
+    reg [DATA_W-1:0] r_tile_tail_hw;    // 0x090: [31:16]=last_tile_w, [15:0]=last_tile_h
+    reg [DATA_W-1:0] r_tile_vol_00;     // 0x094: interior tile pixels / elements
+    reg [DATA_W-1:0] r_tile_vol_01;     // 0x098: right-edge tile pixels / elements
+    reg [DATA_W-1:0] r_tile_vol_10;     // 0x09C: bottom-edge tile pixels / elements
+    reg [DATA_W-1:0] r_tile_vol_11;     // 0x0A0: bottom-right tile pixels / elements
+    reg [DATA_W-1:0] r_ctrl_load_cfg;   // 0x0A4: [31:16]=pad_top_sram_words, [15:0]=load_row_words
+    reg [DATA_W-1:0] r_ctrl_2d_xfer_0;  // 0x0A8: [31:16]=xfer_top_mid, [15:0]=xfer_top_left
+    reg [DATA_W-1:0] r_ctrl_2d_xfer_1;  // 0x0AC: [31:16]=xfer_mid_mid, [15:0]=xfer_mid_left
+    reg [DATA_W-1:0] r_ctrl_in_stride_b;// 0x0B0: in_w * in_c * eb
+    reg [DATA_W-1:0] r_ctrl_out_stride_b;// 0x0B4: out_w * out_c * eb
+    reg [DATA_W-1:0] r_ctrl_in_first_y; // 0x0B8: byte offset for ty==1 in 2D load
+    reg [DATA_W-1:0] r_ctrl_in_step_y;  // 0x0BC: byte step for ty->ty+1 (ty>=1)
+    reg [DATA_W-1:0] r_ctrl_in_first_x; // 0x0C0: byte offset for tx==1 in 2D load
+    reg [DATA_W-1:0] r_ctrl_in_step_x;  // 0x0C4: byte step for tx->tx+1 (tx>=1)
+    reg [DATA_W-1:0] r_ctrl_out_step_y; // 0x0C8: tile_h * nhwc_out_row_bytes
+    reg [DATA_W-1:0] r_ctrl_out_step_x; // 0x0CC: tile_w * out_c * eb
+    reg [DATA_W-1:0] r_ctrl_out_row_w;  // 0x0D0: [31:16]=last_out_row_words, [15:0]=pad_out_row_words
+    reg [DATA_W-1:0] r_ctrl_out_xfer_0; // 0x0D4: [31:16]=out_words_01, [15:0]=out_words_00
+    reg [DATA_W-1:0] r_ctrl_out_xfer_1; // 0x0D8: [31:16]=out_words_11, [15:0]=out_words_10
+    reg [DATA_W-1:0] r_ctrl_last_wgt_w; // 0x0DC: final OC-group dense weight words
+    reg [DATA_W-1:0] r_ctrl_gm_xfer;    // 0x0E0: [31:16]=gm_last_xfer_1, [15:0]=gm_last_xfer_0
+    reg [DATA_W-1:0] r_pool_recip;      // 0x0E4: Q32 reciprocal for AvgPool window
+    reg [DATA_W-1:0] r_rsz_scale_h_lo;  // 0x0E8
+    reg [DATA_W-1:0] r_rsz_scale_h_hi;  // 0x0EC
+    reg [DATA_W-1:0] r_rsz_scale_w_lo;  // 0x0F0
+    reg [DATA_W-1:0] r_rsz_scale_w_hi;  // 0x0F4
+    reg [DATA_W-1:0] r_rsz_tstep_h_lo;  // 0x0F8
+    reg [DATA_W-1:0] r_rsz_tstep_h_hi;  // 0x0FC
+    reg [DATA_W-1:0] r_rsz_tstep_w_lo;  // 0x168
+    reg [DATA_W-1:0] r_rsz_tstep_w_hi;  // 0x16C
+    reg [DATA_W-1:0] r_rsz_cstep_h_lo;  // 0x170
+    reg [DATA_W-1:0] r_rsz_cstep_h_hi;  // 0x174
+    reg [DATA_W-1:0] r_rsz_cstep_w_lo;  // 0x178
+    reg [DATA_W-1:0] r_rsz_cstep_w_hi;  // 0x17C
+    reg [DATA_W-1:0] r_super_in_xfer_0; // 0x1D4
+    reg [DATA_W-1:0] r_super_in_xfer_1; // 0x1D8
+    reg [DATA_W-1:0] r_super_in_row_w;  // 0x1DC
+    reg [DATA_W-1:0] r_super_in_col_w;  // 0x1E0
 
     // ─── Read-Only Hardware Config ───
     wire [DATA_W-1:0] hw_version = {8'd0, VERSION_MAJOR, VERSION_MINOR, VERSION_PATCH};
@@ -287,58 +382,144 @@ module npu_csr #(
 
     // ─── Register outputs ───
     wire super_mux = ctrl_super_req && ctrl_super_slot_valid;
-    assign reg_layer_mode       = super_mux ? r_super_desc[ctrl_super_slot][0]  : r_layer_mode;
-    assign reg_in_dim_hw        = super_mux ? r_super_desc[ctrl_super_slot][1]  : r_in_dim_hw;
-    assign reg_in_dim_c         = super_mux ? r_super_desc[ctrl_super_slot][2]  : r_in_dim_c;
-    assign reg_out_dim_hw       = super_mux ? r_super_desc[ctrl_super_slot][3]  : r_out_dim_hw;
-    assign reg_out_dim_c        = super_mux ? r_super_desc[ctrl_super_slot][4]  : r_out_dim_c;
-    assign reg_kernel_size      = super_mux ? r_super_desc[ctrl_super_slot][5]  : r_kernel_size;
-    assign reg_stride           = super_mux ? r_super_desc[ctrl_super_slot][6]  : r_stride;
-    assign reg_padding          = super_mux ? r_super_desc[ctrl_super_slot][7]  : r_padding;
-    assign reg_pool_cfg         = super_mux ? r_super_desc[ctrl_super_slot][8]  : r_pool_cfg;
-    assign reg_resize_cfg       = super_mux ? r_super_desc[ctrl_super_slot][9]  : r_resize_cfg;
-    assign reg_concat_cfg       = super_mux ? r_super_desc[ctrl_super_slot][11] : r_concat_cfg;
-    assign reg_tile_cfg         = super_mux ? r_super_desc[ctrl_super_slot][12] : r_tile_cfg;
-    assign reg_tile_count       = super_mux ? r_super_desc[ctrl_super_slot][13] : r_tile_count;
-    assign reg_sram_base        = super_mux ? r_super_desc[ctrl_super_slot][14] : r_sram_base;
-    assign reg_dma_in_addr      = super_mux ? r_super_desc[ctrl_super_slot][15] : r_dma_in_addr;
-    assign reg_dma_out_addr     = super_mux ? r_super_desc[ctrl_super_slot][16] : r_dma_out_addr;
-    assign reg_dma_wgt_addr     = super_mux ? r_super_desc[ctrl_super_slot][17] : r_dma_wgt_addr;
-    assign reg_dma_param_addr   = super_mux ? r_super_desc[ctrl_super_slot][18] : r_dma_param_addr;
-    assign reg_dma_in_stride    = super_mux ? r_super_desc[ctrl_super_slot][19] : r_dma_in_stride;
-    assign reg_dma_out_stride   = super_mux ? r_super_desc[ctrl_super_slot][20] : r_dma_out_stride;
-    assign reg_dma_ctrl         = super_mux ? r_super_desc[ctrl_super_slot][21] : r_dma_ctrl;
-    assign reg_dma_add_b_addr   = super_mux ? r_super_desc[ctrl_super_slot][22] : r_dma_add_b_addr;
-    assign reg_dma_add_param_addr = super_mux ? r_super_desc[ctrl_super_slot][23] : r_dma_add_param;
-    assign reg_dma_in_size      = super_mux ? r_super_desc[ctrl_super_slot][24] : r_dma_in_size;
-    assign reg_dma_wgt_size     = super_mux ? r_super_desc[ctrl_super_slot][25] : r_dma_wgt_size;
-    assign reg_dma_out_size     = super_mux ? r_super_desc[ctrl_super_slot][26] : r_dma_out_size;
-    assign reg_dma_tile_in_size = super_mux ? r_super_desc[ctrl_super_slot][27] : r_dma_tile_in_size;
-    assign reg_dma_tile_out_size = super_mux ? r_super_desc[ctrl_super_slot][28] : r_dma_tile_out_size;
-    assign reg_dma_store_mode   = super_mux ? r_super_desc[ctrl_super_slot][29] : r_dma_store_mode;
-    assign reg_dma_row_cfg      = super_mux ? r_super_desc[ctrl_super_slot][30] : r_dma_row_cfg;
-    assign reg_dma_wgt_per_oc   = super_mux ? r_super_desc[ctrl_super_slot][31] : r_dma_wgt_per_oc;
-    assign reg_wgt_layout       = super_mux ? r_super_desc[ctrl_super_slot][32] : r_wgt_layout;
-    assign reg_tile_in_hw       = super_mux ? r_super_desc[ctrl_super_slot][33] : r_tile_in_hw;
-    assign reg_next_param_addr  = super_mux ? r_super_desc[ctrl_super_slot][34] : r_next_param_addr;
-    assign reg_next_param_cfg   = super_mux ? r_super_desc[ctrl_super_slot][35] : r_next_param_cfg;
-    assign reg_param_bank_ctrl  = super_mux ? r_super_desc[ctrl_super_slot][36] : r_param_bank_ctrl;
-    assign reg_post_ctrl        = super_mux ? r_super_desc[ctrl_super_slot][37] : r_post_ctrl;
+    wire [DATA_W-1:0] super_desc_active [0:43];
+    genvar sg_i;
+    generate
+        for (sg_i = 0; sg_i < 44; sg_i = sg_i + 1) begin : g_super_slot_mux
+            assign super_desc_active[sg_i] =
+                (ctrl_super_slot == 2'd0) ? r_super_desc0[sg_i] :
+                (ctrl_super_slot == 2'd1) ? r_super_desc1[sg_i] :
+                (ctrl_super_slot == 2'd2) ? r_super_desc2[sg_i] :
+                                            r_super_desc3[sg_i];
+        end
+    endgenerate
+    assign reg_layer_mode       = super_mux ? super_desc_active[0]  : r_layer_mode;
+    assign reg_in_dim_hw        = super_mux ? super_desc_active[1]  : r_in_dim_hw;
+    assign reg_in_dim_c         = super_mux ? super_desc_active[2]  : r_in_dim_c;
+    assign reg_out_dim_hw       = super_mux ? super_desc_active[3]  : r_out_dim_hw;
+    assign reg_out_dim_c        = super_mux ? super_desc_active[4]  : r_out_dim_c;
+    assign reg_kernel_size      = super_mux ? super_desc_active[5]  : r_kernel_size;
+    assign reg_stride           = super_mux ? super_desc_active[6]  : r_stride;
+    assign reg_padding          = super_mux ? super_desc_active[7]  : r_padding;
+    assign reg_pool_cfg         = super_mux ? super_desc_active[8]  : r_pool_cfg;
+    assign reg_resize_cfg       = super_mux ? super_desc_active[9]  : r_resize_cfg;
+    assign reg_concat_cfg       = super_mux ? super_desc_active[11] : r_concat_cfg;
+    assign reg_tile_cfg         = super_mux ? super_desc_active[12] : r_tile_cfg;
+    assign reg_tile_count       = super_mux ? super_desc_active[13] : r_tile_count;
+    assign reg_sram_base        = super_mux ? super_desc_active[14] : r_sram_base;
+    assign reg_dma_in_addr      = super_mux ? super_desc_active[15] : r_dma_in_addr;
+    assign reg_dma_out_addr     = super_mux ? super_desc_active[16] : r_dma_out_addr;
+    assign reg_dma_wgt_addr     = super_mux ? super_desc_active[17] : r_dma_wgt_addr;
+    assign reg_dma_param_addr   = super_mux ? super_desc_active[18] : r_dma_param_addr;
+    assign reg_dma_in_stride    = super_mux ? super_desc_active[19] : r_dma_in_stride;
+    assign reg_dma_out_stride   = super_mux ? super_desc_active[20] : r_dma_out_stride;
+    assign reg_dma_ctrl         = super_mux ? super_desc_active[21] : r_dma_ctrl;
+    assign reg_dma_add_b_addr   = super_mux ? super_desc_active[22] : r_dma_add_b_addr;
+    assign reg_dma_add_param_addr = super_mux ? super_desc_active[23] : r_dma_add_param;
+    assign reg_dma_in_size      = super_mux ? super_desc_active[24] : r_dma_in_size;
+    assign reg_dma_wgt_size     = super_mux ? super_desc_active[25] : r_dma_wgt_size;
+    assign reg_dma_out_size     = super_mux ? super_desc_active[26] : r_dma_out_size;
+    assign reg_dma_tile_in_size = super_mux ? super_desc_active[27] : r_dma_tile_in_size;
+    assign reg_dma_tile_out_size = super_mux ? super_desc_active[28] : r_dma_tile_out_size;
+    assign reg_dma_store_mode   = super_mux ? super_desc_active[29] : r_dma_store_mode;
+    assign reg_dma_row_cfg      = super_mux ? super_desc_active[30] : r_dma_row_cfg;
+    assign reg_dma_wgt_per_oc   = super_mux ? super_desc_active[31] : r_dma_wgt_per_oc;
+    assign reg_wgt_layout       = super_mux ? super_desc_active[32] : r_wgt_layout;
+    assign reg_tile_in_hw       = super_mux ? super_desc_active[33] : r_tile_in_hw;
+    assign reg_next_param_addr  = super_mux ? super_desc_active[34] : r_next_param_addr;
+    assign reg_next_param_cfg   = super_mux ? super_desc_active[35] : r_next_param_cfg;
+    assign reg_param_bank_ctrl  = super_mux ? super_desc_active[36] : r_param_bank_ctrl;
+    assign reg_post_ctrl        = super_mux ? super_desc_active[37] : r_post_ctrl;
     assign reg_post_param_addr  = reg_dma_param_addr; // dual-mapped
-    assign reg_post_param_count = super_mux ? r_super_desc[ctrl_super_slot][38] : r_post_param_count;
-    assign reg_post_clamp       = super_mux ? r_super_desc[ctrl_super_slot][39] : r_post_clamp;
-    assign reg_post_act_cfg     = super_mux ? r_super_desc[ctrl_super_slot][40] : r_post_act_cfg;
+    assign reg_post_param_count = super_mux ? super_desc_active[38] : r_post_param_count;
+    assign reg_post_clamp       = super_mux ? super_desc_active[39] : r_post_clamp;
+    assign reg_post_act_cfg     = super_mux ? super_desc_active[40] : r_post_act_cfg;
     assign reg_post_add_param_addr = reg_dma_add_param_addr; // dual-mapped
     assign reg_post_add_input_addr = reg_dma_add_b_addr; // dual-mapped
-    assign reg_post_add_stride  = super_mux ? r_super_desc[ctrl_super_slot][41] : r_post_add_stride;
-    assign reg_wgt_sram_base    = super_mux ? r_super_desc[ctrl_super_slot][42] : 32'd0;
-    assign reg_param_sram_base  = super_mux ? r_super_desc[ctrl_super_slot][43] : 32'd0;
+    assign reg_post_add_stride  = super_mux ? super_desc_active[41] : r_post_add_stride;
+    assign reg_wgt_sram_base    = super_mux ? super_desc_active[42] : 32'd0;
+    assign reg_param_sram_base  = super_mux ? super_desc_active[43] : 32'd0;
+
+    // Super-block slot-specific kernel geometry (Conv1x1 / DW3x3 / Conv1x1 / Add)
+    // derived purely by shifts/add without expanding the 44-word slot arrays.
+    wire [31:0] super_dw_k_depth = (reg_in_dim_c << 3) + reg_in_dim_c;
+    assign reg_kernel_eff     = super_mux
+                              ? ((ctrl_super_slot == 2'd1) ? {16'd3, 16'd3}
+                               : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd1, 16'd1})
+                              : r_kernel_eff;
+    assign reg_kernel_vol     = super_mux
+                              ? ((ctrl_super_slot == 2'd1) ? {16'd0, 16'd9}
+                               : (ctrl_super_slot == 2'd3) ? 32'd0 : {16'd0, 16'd1})
+                              : r_kernel_vol;
+    assign reg_k_depth        = super_mux
+                              ? ((ctrl_super_slot == 2'd1) ? super_dw_k_depth
+                               : (ctrl_super_slot == 2'd3) ? 32'd0 : reg_in_dim_c)
+                              : r_k_depth;
+    assign reg_in_hw_elems    = r_in_hw_elems;
+    assign reg_in_total_words = super_mux ? (reg_dma_in_size >> 2) : r_in_total_words;
+    assign reg_tile_tail_hw   = r_tile_tail_hw;
+    wire [31:0] sp_th_w  = {16'd0, reg_tile_cfg[15:0]};
+    wire [31:0] sp_tw_w  = {16'd0, reg_tile_cfg[31:16]};
+    wire [31:0] sp_lth_w = {16'd0, r_tile_tail_hw[15:0]};
+    wire [31:0] sp_ltw_w = {16'd0, r_tile_tail_hw[31:16]};
+    assign reg_tile_vol_00    = (super_mux && ctrl_super_slot == 2'd3)
+                              ? {14'd0, r_ctrl_out_xfer_0[15:0], 2'b00}
+                              : (super_mux && ctrl_super_slot == 2'd0)
+                              ? (r_tile_vol_00 + ((sp_th_w + sp_tw_w) << 1) + 32'd4)
+                              : r_tile_vol_00;
+    assign reg_tile_vol_01    = (super_mux && ctrl_super_slot == 2'd3)
+                              ? {14'd0, r_ctrl_out_xfer_0[31:16], 2'b00}
+                              : (super_mux && ctrl_super_slot == 2'd0)
+                              ? (r_tile_vol_01 + ((sp_th_w + sp_ltw_w) << 1) + 32'd4)
+                              : r_tile_vol_01;
+    assign reg_tile_vol_10    = (super_mux && ctrl_super_slot == 2'd3)
+                              ? {14'd0, r_ctrl_out_xfer_1[15:0], 2'b00}
+                              : (super_mux && ctrl_super_slot == 2'd0)
+                              ? (r_tile_vol_10 + ((sp_lth_w + sp_tw_w) << 1) + 32'd4)
+                              : r_tile_vol_10;
+    assign reg_tile_vol_11    = (super_mux && ctrl_super_slot == 2'd3)
+                              ? {14'd0, r_ctrl_out_xfer_1[31:16], 2'b00}
+                              : (super_mux && ctrl_super_slot == 2'd0)
+                              ? (r_tile_vol_11 + ((sp_lth_w + sp_ltw_w) << 1) + 32'd4)
+                              : r_tile_vol_11;
+    assign reg_ctrl_load_cfg     = r_ctrl_load_cfg;
+    assign reg_ctrl_2d_xfer_0    = r_ctrl_2d_xfer_0;
+    assign reg_ctrl_2d_xfer_1    = r_ctrl_2d_xfer_1;
+    assign reg_ctrl_in_stride_b  = r_ctrl_in_stride_b;
+    assign reg_ctrl_out_stride_b = r_ctrl_out_stride_b;
+    assign reg_ctrl_in_first_y   = r_ctrl_in_first_y;
+    assign reg_ctrl_in_step_y    = r_ctrl_in_step_y;
+    assign reg_ctrl_in_first_x   = r_ctrl_in_first_x;
+    assign reg_ctrl_in_step_x    = r_ctrl_in_step_x;
+    assign reg_ctrl_out_step_y   = r_ctrl_out_step_y;
+    assign reg_ctrl_out_step_x   = r_ctrl_out_step_x;
+    assign reg_ctrl_out_row_w    = r_ctrl_out_row_w;
+    assign reg_ctrl_out_xfer_0   = r_ctrl_out_xfer_0;
+    assign reg_ctrl_out_xfer_1   = r_ctrl_out_xfer_1;
+    assign reg_ctrl_last_wgt_w   = r_ctrl_last_wgt_w;
+    assign reg_ctrl_gm_xfer      = r_ctrl_gm_xfer;
+    assign reg_pool_recip        = r_pool_recip;
+    assign reg_rsz_scale_h_lo    = r_rsz_scale_h_lo;
+    assign reg_rsz_scale_h_hi    = r_rsz_scale_h_hi;
+    assign reg_rsz_scale_w_lo    = r_rsz_scale_w_lo;
+    assign reg_rsz_scale_w_hi    = r_rsz_scale_w_hi;
+    assign reg_rsz_tstep_h_lo    = r_rsz_tstep_h_lo;
+    assign reg_rsz_tstep_h_hi    = r_rsz_tstep_h_hi;
+    assign reg_rsz_tstep_w_lo    = r_rsz_tstep_w_lo;
+    assign reg_rsz_tstep_w_hi    = r_rsz_tstep_w_hi;
+    assign reg_rsz_cstep_h_lo    = r_rsz_cstep_h_lo;
+    assign reg_rsz_cstep_h_hi    = r_rsz_cstep_h_hi;
+    assign reg_rsz_cstep_w_lo    = r_rsz_cstep_w_lo;
+    assign reg_rsz_cstep_w_hi    = r_rsz_cstep_w_hi;
+    assign reg_super_in_xfer_0   = r_super_in_xfer_0;
+    assign reg_super_in_xfer_1   = r_super_in_xfer_1;
+    assign reg_super_in_row_w    = r_super_in_row_w;
+    assign reg_super_in_col_w    = r_super_in_col_w;
 
     // ─── Status register (assembled from hw inputs) ───
     wire [DATA_W-1:0] status_reg = {16'd0, hw_curr_layer, 4'd0,
                                      hw_done, hw_error, hw_dma_busy, hw_busy};
 
-    integer super_i;
     integer super_j;
 
     // ─── Main register write/read logic ───
@@ -394,9 +575,55 @@ module npu_csr #(
             r_post_clamp    <= 32'd0;
             r_post_act_cfg  <= 32'd0;
             r_post_add_stride <= 32'd0;
-            for (super_i = 0; super_i < 4; super_i = super_i + 1)
-                for (super_j = 0; super_j < 44; super_j = super_j + 1)
-                    r_super_desc[super_i][super_j] <= 32'd0;
+            r_kernel_eff       <= 32'd0;
+            r_kernel_vol       <= 32'd0;
+            r_k_depth          <= 32'd0;
+            r_in_hw_elems      <= 32'd0;
+            r_in_total_words   <= 32'd0;
+            r_tile_tail_hw     <= 32'd0;
+            r_tile_vol_00      <= 32'd0;
+            r_tile_vol_01      <= 32'd0;
+            r_tile_vol_10      <= 32'd0;
+            r_tile_vol_11      <= 32'd0;
+            r_ctrl_load_cfg    <= 32'd0;
+            r_ctrl_2d_xfer_0   <= 32'd0;
+            r_ctrl_2d_xfer_1   <= 32'd0;
+            r_ctrl_in_stride_b <= 32'd0;
+            r_ctrl_out_stride_b<= 32'd0;
+            r_ctrl_in_first_y  <= 32'd0;
+            r_ctrl_in_step_y   <= 32'd0;
+            r_ctrl_in_first_x  <= 32'd0;
+            r_ctrl_in_step_x   <= 32'd0;
+            r_ctrl_out_step_y  <= 32'd0;
+            r_ctrl_out_step_x  <= 32'd0;
+            r_ctrl_out_row_w   <= 32'd0;
+            r_ctrl_out_xfer_0  <= 32'd0;
+            r_ctrl_out_xfer_1  <= 32'd0;
+            r_ctrl_last_wgt_w  <= 32'd0;
+            r_ctrl_gm_xfer     <= 32'd0;
+            r_pool_recip       <= 32'd0;
+            r_rsz_scale_h_lo   <= 32'd0;
+            r_rsz_scale_h_hi   <= 32'd0;
+            r_rsz_scale_w_lo   <= 32'd0;
+            r_rsz_scale_w_hi   <= 32'd0;
+            r_rsz_tstep_h_lo   <= 32'd0;
+            r_rsz_tstep_h_hi   <= 32'd0;
+            r_rsz_tstep_w_lo   <= 32'd0;
+            r_rsz_tstep_w_hi   <= 32'd0;
+            r_rsz_cstep_h_lo   <= 32'd0;
+            r_rsz_cstep_h_hi   <= 32'd0;
+            r_rsz_cstep_w_lo   <= 32'd0;
+            r_rsz_cstep_w_hi   <= 32'd0;
+            r_super_in_xfer_0  <= 32'd0;
+            r_super_in_xfer_1  <= 32'd0;
+            r_super_in_row_w   <= 32'd0;
+            r_super_in_col_w   <= 32'd0;
+            for (super_j = 0; super_j < 44; super_j = super_j + 1) begin
+                r_super_desc0[super_j] <= 32'd0;
+                r_super_desc1[super_j] <= 32'd0;
+                r_super_desc2[super_j] <= 32'd0;
+                r_super_desc3[super_j] <= 32'd0;
+            end
         end else begin
             // ─── Self-clearing control bits (pulse for 1 cycle) ───
             r_ctrl[0] <= 1'b0;  // START auto-clear
@@ -449,6 +676,39 @@ module npu_csr #(
                         12'h070: r_tile_cfg   <= wb_dat_i;
                         12'h074: r_tile_count <= wb_dat_i;
                         12'h078: r_sram_base  <= wb_dat_i;
+                        12'h07C: r_kernel_eff       <= wb_dat_i;
+                        12'h080: r_kernel_vol       <= wb_dat_i;
+                        12'h084: r_k_depth          <= wb_dat_i;
+                        12'h088: r_in_hw_elems      <= wb_dat_i;
+                        12'h08C: r_in_total_words   <= wb_dat_i;
+                        12'h090: r_tile_tail_hw     <= wb_dat_i;
+                        12'h094: r_tile_vol_00      <= wb_dat_i;
+                        12'h098: r_tile_vol_01      <= wb_dat_i;
+                        12'h09C: r_tile_vol_10      <= wb_dat_i;
+                        12'h0A0: r_tile_vol_11      <= wb_dat_i;
+                        12'h0A4: r_ctrl_load_cfg    <= wb_dat_i;
+                        12'h0A8: r_ctrl_2d_xfer_0   <= wb_dat_i;
+                        12'h0AC: r_ctrl_2d_xfer_1   <= wb_dat_i;
+                        12'h0B0: r_ctrl_in_stride_b <= wb_dat_i;
+                        12'h0B4: r_ctrl_out_stride_b<= wb_dat_i;
+                        12'h0B8: r_ctrl_in_first_y  <= wb_dat_i;
+                        12'h0BC: r_ctrl_in_step_y   <= wb_dat_i;
+                        12'h0C0: r_ctrl_in_first_x  <= wb_dat_i;
+                        12'h0C4: r_ctrl_in_step_x   <= wb_dat_i;
+                        12'h0C8: r_ctrl_out_step_y  <= wb_dat_i;
+                        12'h0CC: r_ctrl_out_step_x  <= wb_dat_i;
+                        12'h0D0: r_ctrl_out_row_w   <= wb_dat_i;
+                        12'h0D4: r_ctrl_out_xfer_0  <= wb_dat_i;
+                        12'h0D8: r_ctrl_out_xfer_1  <= wb_dat_i;
+                        12'h0DC: r_ctrl_last_wgt_w  <= wb_dat_i;
+                        12'h0E0: r_ctrl_gm_xfer     <= wb_dat_i;
+                        12'h0E4: r_pool_recip       <= wb_dat_i;
+                        12'h0E8: r_rsz_scale_h_lo   <= wb_dat_i;
+                        12'h0EC: r_rsz_scale_h_hi   <= wb_dat_i;
+                        12'h0F0: r_rsz_scale_w_lo   <= wb_dat_i;
+                        12'h0F4: r_rsz_scale_w_hi   <= wb_dat_i;
+                        12'h0F8: r_rsz_tstep_h_lo   <= wb_dat_i;
+                        12'h0FC: r_rsz_tstep_h_hi   <= wb_dat_i;
 
                         // Group 2: DMA Configuration
                         12'h100: r_dma_in_addr   <= wb_dat_i;
@@ -479,6 +739,16 @@ module npu_csr #(
                         12'h158: r_param_bank_ctrl  <= wb_dat_i;
                         12'h160: if (!r_super_frozen) r_super_ctrl <= wb_dat_i;
                         12'h13C: r_tile_in_hw       <= wb_dat_i;
+                        12'h168: r_rsz_tstep_w_lo   <= wb_dat_i;
+                        12'h16C: r_rsz_tstep_w_hi   <= wb_dat_i;
+                        12'h170: r_rsz_cstep_h_lo   <= wb_dat_i;
+                        12'h174: r_rsz_cstep_h_hi   <= wb_dat_i;
+                        12'h178: r_rsz_cstep_w_lo   <= wb_dat_i;
+                        12'h17C: r_rsz_cstep_w_hi   <= wb_dat_i;
+                        12'h1D4: r_super_in_xfer_0  <= wb_dat_i;
+                        12'h1D8: r_super_in_xfer_1  <= wb_dat_i;
+                        12'h1DC: r_super_in_row_w   <= wb_dat_i;
+                        12'h1E0: r_super_in_col_w   <= wb_dat_i;
 
                         // Group 3: Post-Processing Configuration
                         12'h180: r_post_ctrl        <= wb_dat_i;
@@ -495,9 +765,14 @@ module npu_csr #(
                         12'b0100_????_????:
                             if (!r_super_frozen
                                 && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
-                                && addr[7:2] < 6'd44)
-                                r_super_desc[r_super_ctrl[9:8]][addr[7:2]]
-                                    <= wb_dat_i;
+                                && addr[7:2] < 6'd44) begin
+                                case (r_super_ctrl[9:8])
+                                    2'd0: r_super_desc0[addr[7:2]] <= wb_dat_i;
+                                    2'd1: r_super_desc1[addr[7:2]] <= wb_dat_i;
+                                    2'd2: r_super_desc2[addr[7:2]] <= wb_dat_i;
+                                    2'd3: r_super_desc3[addr[7:2]] <= wb_dat_i;
+                                endcase
+                            end
 
                         default: ; // ignore writes to RO/reserved
                     endcase
@@ -556,6 +831,39 @@ module npu_csr #(
                         12'h070: wb_dat_o <= r_tile_cfg;
                         12'h074: wb_dat_o <= r_tile_count;
                         12'h078: wb_dat_o <= r_sram_base;
+                        12'h07C: wb_dat_o <= r_kernel_eff;
+                        12'h080: wb_dat_o <= r_kernel_vol;
+                        12'h084: wb_dat_o <= r_k_depth;
+                        12'h088: wb_dat_o <= r_in_hw_elems;
+                        12'h08C: wb_dat_o <= r_in_total_words;
+                        12'h090: wb_dat_o <= r_tile_tail_hw;
+                        12'h094: wb_dat_o <= r_tile_vol_00;
+                        12'h098: wb_dat_o <= r_tile_vol_01;
+                        12'h09C: wb_dat_o <= r_tile_vol_10;
+                        12'h0A0: wb_dat_o <= r_tile_vol_11;
+                        12'h0A4: wb_dat_o <= r_ctrl_load_cfg;
+                        12'h0A8: wb_dat_o <= r_ctrl_2d_xfer_0;
+                        12'h0AC: wb_dat_o <= r_ctrl_2d_xfer_1;
+                        12'h0B0: wb_dat_o <= r_ctrl_in_stride_b;
+                        12'h0B4: wb_dat_o <= r_ctrl_out_stride_b;
+                        12'h0B8: wb_dat_o <= r_ctrl_in_first_y;
+                        12'h0BC: wb_dat_o <= r_ctrl_in_step_y;
+                        12'h0C0: wb_dat_o <= r_ctrl_in_first_x;
+                        12'h0C4: wb_dat_o <= r_ctrl_in_step_x;
+                        12'h0C8: wb_dat_o <= r_ctrl_out_step_y;
+                        12'h0CC: wb_dat_o <= r_ctrl_out_step_x;
+                        12'h0D0: wb_dat_o <= r_ctrl_out_row_w;
+                        12'h0D4: wb_dat_o <= r_ctrl_out_xfer_0;
+                        12'h0D8: wb_dat_o <= r_ctrl_out_xfer_1;
+                        12'h0DC: wb_dat_o <= r_ctrl_last_wgt_w;
+                        12'h0E0: wb_dat_o <= r_ctrl_gm_xfer;
+                        12'h0E4: wb_dat_o <= r_pool_recip;
+                        12'h0E8: wb_dat_o <= r_rsz_scale_h_lo;
+                        12'h0EC: wb_dat_o <= r_rsz_scale_h_hi;
+                        12'h0F0: wb_dat_o <= r_rsz_scale_w_lo;
+                        12'h0F4: wb_dat_o <= r_rsz_scale_w_hi;
+                        12'h0F8: wb_dat_o <= r_rsz_tstep_h_lo;
+                        12'h0FC: wb_dat_o <= r_rsz_tstep_h_hi;
 
                         // Group 2: DMA Configuration
                         12'h100: wb_dat_o <= r_dma_in_addr;
@@ -588,6 +896,16 @@ module npu_csr #(
                         12'h164: wb_dat_o <= {28'd0, ctrl_super_slot,
                                               r_super_frozen, 1'b0};
                         12'h13C: wb_dat_o <= r_tile_in_hw;
+                        12'h168: wb_dat_o <= r_rsz_tstep_w_lo;
+                        12'h16C: wb_dat_o <= r_rsz_tstep_w_hi;
+                        12'h170: wb_dat_o <= r_rsz_cstep_h_lo;
+                        12'h174: wb_dat_o <= r_rsz_cstep_h_hi;
+                        12'h178: wb_dat_o <= r_rsz_cstep_w_lo;
+                        12'h17C: wb_dat_o <= r_rsz_cstep_w_hi;
+                        12'h1D4: wb_dat_o <= r_super_in_xfer_0;
+                        12'h1D8: wb_dat_o <= r_super_in_xfer_1;
+                        12'h1DC: wb_dat_o <= r_super_in_row_w;
+                        12'h1E0: wb_dat_o <= r_super_in_col_w;
 
                         // Group 3: Post-Processing Configuration
                         12'h180: wb_dat_o <= r_post_ctrl;
@@ -601,10 +919,14 @@ module npu_csr #(
 
                         12'b0100_????_????:
                             if ((r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
-                                && addr[7:2] < 6'd44)
-                                wb_dat_o <= r_super_desc[r_super_ctrl[9:8]]
-                                                       [addr[7:2]];
-                            else
+                                && addr[7:2] < 6'd44) begin
+                                case (r_super_ctrl[9:8])
+                                    2'd0: wb_dat_o <= r_super_desc0[addr[7:2]];
+                                    2'd1: wb_dat_o <= r_super_desc1[addr[7:2]];
+                                    2'd2: wb_dat_o <= r_super_desc2[addr[7:2]];
+                                    2'd3: wb_dat_o <= r_super_desc3[addr[7:2]];
+                                endcase
+                            end else
                                 wb_dat_o <= 32'd0;
 
                         default: wb_dat_o <= 32'd0;

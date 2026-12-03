@@ -175,6 +175,27 @@ module npu_top #(
     wire [31:0] reg_post_act_cfg, reg_post_add_param_addr;
     wire [31:0] reg_post_add_input_addr, reg_post_add_stride;
 
+    // --- CSR Offline Precomputed Geometry / Stride / Scale outputs ---
+    wire [31:0] reg_kernel_eff, reg_kernel_vol, reg_k_depth;
+    wire [31:0] reg_in_hw_elems, reg_in_total_words;
+    wire [31:0] reg_tile_tail_hw;
+    wire [31:0] reg_tile_vol_00, reg_tile_vol_01, reg_tile_vol_10, reg_tile_vol_11;
+    wire [31:0] reg_ctrl_load_cfg, reg_ctrl_2d_xfer_0, reg_ctrl_2d_xfer_1;
+    wire [31:0] reg_ctrl_in_stride_b, reg_ctrl_out_stride_b;
+    wire [31:0] reg_ctrl_in_first_y, reg_ctrl_in_step_y;
+    wire [31:0] reg_ctrl_in_first_x, reg_ctrl_in_step_x;
+    wire [31:0] reg_ctrl_out_step_y, reg_ctrl_out_step_x;
+    wire [31:0] reg_ctrl_out_row_w, reg_ctrl_out_xfer_0, reg_ctrl_out_xfer_1;
+    wire [31:0] reg_ctrl_last_wgt_w, reg_ctrl_gm_xfer, reg_pool_recip;
+    wire [31:0] reg_rsz_scale_h_lo, reg_rsz_scale_h_hi;
+    wire [31:0] reg_rsz_scale_w_lo, reg_rsz_scale_w_hi;
+    wire [31:0] reg_rsz_tstep_h_lo, reg_rsz_tstep_h_hi;
+    wire [31:0] reg_rsz_tstep_w_lo, reg_rsz_tstep_w_hi;
+    wire [31:0] reg_rsz_cstep_h_lo, reg_rsz_cstep_h_hi;
+    wire [31:0] reg_rsz_cstep_w_lo, reg_rsz_cstep_w_hi;
+    wire [31:0] reg_super_in_xfer_0, reg_super_in_xfer_1;
+    wire [31:0] reg_super_in_row_w,  reg_super_in_col_w;
+
     // --- Elastic Unified IFM / OFM / Weight SRAM Pool Split ---
     // reg_dma_ctrl[11:8]  selects Partition 0 (IFM) bank count (0 = default 2 -> 32KB).
     // reg_dma_ctrl[15:12] selects Partition 2 (WGT) bank count (0 = default 5 -> 80KB,
@@ -256,6 +277,7 @@ module npu_top #(
     wire        compute_start, compute_done;
     wire        compute_single_tile_en;
     wire [15:0] compute_external_tile_y, compute_external_tile_x;
+    wire [15:0] compute_external_out_y,  compute_external_out_x;
     wire [15:0] compute_external_tile_h, compute_external_tile_w;
     wire        compute_external_origin_en, compute_halo_expand_en;
     wire signed [16:0] compute_external_origin_h, compute_external_origin_w;
@@ -594,7 +616,51 @@ module npu_top #(
         .reg_post_act_cfg       (reg_post_act_cfg),
         .reg_post_add_param_addr(reg_post_add_param_addr),
         .reg_post_add_input_addr(reg_post_add_input_addr),
-        .reg_post_add_stride    (reg_post_add_stride)
+        .reg_post_add_stride    (reg_post_add_stride),
+        // Offline precomputed geometry / stride / scale outputs
+        .reg_kernel_eff         (reg_kernel_eff),
+        .reg_kernel_vol         (reg_kernel_vol),
+        .reg_k_depth            (reg_k_depth),
+        .reg_in_hw_elems        (reg_in_hw_elems),
+        .reg_in_total_words     (reg_in_total_words),
+        .reg_tile_tail_hw       (reg_tile_tail_hw),
+        .reg_tile_vol_00        (reg_tile_vol_00),
+        .reg_tile_vol_01        (reg_tile_vol_01),
+        .reg_tile_vol_10        (reg_tile_vol_10),
+        .reg_tile_vol_11        (reg_tile_vol_11),
+        .reg_ctrl_load_cfg      (reg_ctrl_load_cfg),
+        .reg_ctrl_2d_xfer_0     (reg_ctrl_2d_xfer_0),
+        .reg_ctrl_2d_xfer_1     (reg_ctrl_2d_xfer_1),
+        .reg_ctrl_in_stride_b   (reg_ctrl_in_stride_b),
+        .reg_ctrl_out_stride_b  (reg_ctrl_out_stride_b),
+        .reg_ctrl_in_first_y    (reg_ctrl_in_first_y),
+        .reg_ctrl_in_step_y     (reg_ctrl_in_step_y),
+        .reg_ctrl_in_first_x    (reg_ctrl_in_first_x),
+        .reg_ctrl_in_step_x     (reg_ctrl_in_step_x),
+        .reg_ctrl_out_step_y    (reg_ctrl_out_step_y),
+        .reg_ctrl_out_step_x    (reg_ctrl_out_step_x),
+        .reg_ctrl_out_row_w     (reg_ctrl_out_row_w),
+        .reg_ctrl_out_xfer_0    (reg_ctrl_out_xfer_0),
+        .reg_ctrl_out_xfer_1    (reg_ctrl_out_xfer_1),
+        .reg_ctrl_last_wgt_w    (reg_ctrl_last_wgt_w),
+        .reg_ctrl_gm_xfer       (reg_ctrl_gm_xfer),
+        .reg_pool_recip         (reg_pool_recip),
+        .reg_rsz_scale_h_lo     (reg_rsz_scale_h_lo),
+        .reg_rsz_scale_h_hi     (reg_rsz_scale_h_hi),
+        .reg_rsz_scale_w_lo     (reg_rsz_scale_w_lo),
+        .reg_rsz_scale_w_hi     (reg_rsz_scale_w_hi),
+        .reg_rsz_tstep_h_lo     (reg_rsz_tstep_h_lo),
+        .reg_rsz_tstep_h_hi     (reg_rsz_tstep_h_hi),
+        .reg_rsz_tstep_w_lo     (reg_rsz_tstep_w_lo),
+        .reg_rsz_tstep_w_hi     (reg_rsz_tstep_w_hi),
+        .reg_rsz_cstep_h_lo     (reg_rsz_cstep_h_lo),
+        .reg_rsz_cstep_h_hi     (reg_rsz_cstep_h_hi),
+        .reg_rsz_cstep_w_lo     (reg_rsz_cstep_w_lo),
+        .reg_rsz_cstep_w_hi     (reg_rsz_cstep_w_hi),
+        .reg_super_in_xfer_0    (reg_super_in_xfer_0),
+        .reg_super_in_xfer_1    (reg_super_in_xfer_1),
+        .reg_super_in_row_w     (reg_super_in_row_w),
+        .reg_super_in_col_w     (reg_super_in_col_w)
     );
 
     // ════════════════════════════════════════════════════════════════════
@@ -651,6 +717,8 @@ module npu_top #(
         .compute_single_tile_en(compute_single_tile_en),
         .compute_external_tile_y(compute_external_tile_y),
         .compute_external_tile_x(compute_external_tile_x),
+        .compute_external_out_y (compute_external_out_y),
+        .compute_external_out_x (compute_external_out_x),
         .compute_external_tile_h(compute_external_tile_h),
         .compute_external_tile_w(compute_external_tile_w),
         .compute_external_origin_en(compute_external_origin_en),
@@ -733,8 +801,38 @@ module npu_top #(
         .cfg_ofm_bank_offset(p1_half_words),
         .cfg_wgt_depth      (eff_wgt_depth),
         // Auto-restart
-        .ctrl_auto_next  (ctrl_auto_next),
-        .cfg_layer_count (reg_layer_count)
+        .ctrl_auto_next         (ctrl_auto_next),
+        .cfg_layer_count        (reg_layer_count),
+        // Offline precomputed geometry / step CSRs
+        .cfg_pool_recip         (reg_pool_recip),
+        .cfg_tile_in_hw         (reg_tile_in_hw),
+        .cfg_kernel_eff         (reg_kernel_eff),
+        .cfg_kernel_vol         (reg_kernel_vol),
+        .cfg_k_depth            (reg_k_depth),
+        .cfg_in_hw_elems        (reg_in_hw_elems),
+        .cfg_tile_tail_hw       (reg_tile_tail_hw),
+        .cfg_ctrl_load_cfg      (reg_ctrl_load_cfg),
+        .cfg_ctrl_2d_xfer_0     (reg_ctrl_2d_xfer_0),
+        .cfg_ctrl_2d_xfer_1     (reg_ctrl_2d_xfer_1),
+        .cfg_ctrl_in_stride_b   (reg_ctrl_in_stride_b),
+        .cfg_ctrl_out_stride_b  (reg_ctrl_out_stride_b),
+        .cfg_ctrl_in_first_y    (reg_ctrl_in_first_y),
+        .cfg_ctrl_in_step_y     (reg_ctrl_in_step_y),
+        .cfg_ctrl_in_first_x    (reg_ctrl_in_first_x),
+        .cfg_ctrl_in_step_x     (reg_ctrl_in_step_x),
+        .cfg_ctrl_out_step_y    (reg_ctrl_out_step_y),
+        .cfg_ctrl_out_step_x    (reg_ctrl_out_step_x),
+        .cfg_ctrl_out_row_w     (reg_ctrl_out_row_w),
+        .cfg_ctrl_out_xfer_0    (reg_ctrl_out_xfer_0),
+        .cfg_ctrl_out_xfer_1    (reg_ctrl_out_xfer_1),
+        .cfg_ctrl_last_wgt_w    (reg_ctrl_last_wgt_w),
+        .cfg_ctrl_gm_xfer       (reg_ctrl_gm_xfer),
+        .cfg_rsz_cstep_h        ({reg_rsz_cstep_h_hi, reg_rsz_cstep_h_lo}),
+        .cfg_rsz_cstep_w        ({reg_rsz_cstep_w_hi, reg_rsz_cstep_w_lo}),
+        .cfg_super_in_xfer_0    (reg_super_in_xfer_0),
+        .cfg_super_in_xfer_1    (reg_super_in_xfer_1),
+        .cfg_super_in_row_w     (reg_super_in_row_w),
+        .cfg_super_in_col_w     (reg_super_in_col_w)
     );
 
     // ════════════════════════════════════════════════════════════════════
@@ -1268,6 +1366,22 @@ module npu_top #(
         .cfg_concat_cfg (reg_concat_cfg),
         .cfg_param_base (compute_param_base[PARAM_ADDR_W-1:0]),
         .cfg_2d_load    (npu_2d_load),  // 2D load when in_stride set
+        // Offline precomputed geometry & scale CSRs
+        .cfg_tile_in_hw     (reg_tile_in_hw),
+        .cfg_kernel_eff     (reg_kernel_eff),
+        .cfg_kernel_vol     (reg_kernel_vol),
+        .cfg_k_depth        (reg_k_depth),
+        .cfg_in_total_words (reg_in_total_words),
+        .cfg_tile_tail_hw   (reg_tile_tail_hw),
+        .cfg_tile_vol_00    (reg_tile_vol_00),
+        .cfg_tile_vol_01    (reg_tile_vol_01),
+        .cfg_tile_vol_10    (reg_tile_vol_10),
+        .cfg_tile_vol_11    (reg_tile_vol_11),
+        .cfg_pool_recip     (reg_pool_recip),
+        .cfg_rsz_scale_h    ({reg_rsz_scale_h_hi, reg_rsz_scale_h_lo}),
+        .cfg_rsz_scale_w    ({reg_rsz_scale_w_hi, reg_rsz_scale_w_lo}),
+        .cfg_rsz_tstep_h    ({reg_rsz_tstep_h_hi, reg_rsz_tstep_h_lo}),
+        .cfg_rsz_tstep_w    ({reg_rsz_tstep_w_hi, reg_rsz_tstep_w_lo}),
         // Weight SRAM Port B
         .wgt_rd_en      (wgt_b_en),
         .wgt_rd_addr    (wgt_b_addr),
@@ -1318,6 +1432,8 @@ module npu_top #(
         .cfg_single_tile_en (compute_single_tile_en),
         .cfg_external_tile_y(compute_external_tile_y),
         .cfg_external_tile_x(compute_external_tile_x),
+        .cfg_external_out_y (compute_external_out_y),
+        .cfg_external_out_x (compute_external_out_x),
         .cfg_external_tile_h_actual(compute_external_tile_h),
         .cfg_external_tile_w_actual(compute_external_tile_w),
         .cfg_external_origin_en(compute_external_origin_en),

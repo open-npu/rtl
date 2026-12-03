@@ -53,11 +53,28 @@ async def reset_dut(dut):
     dut.cfg_halo_expand_en.value = 0
     dut.cfg_external_tile_y.value = 0
     dut.cfg_external_tile_x.value = 0
+    dut.cfg_external_out_y.value = 0
+    dut.cfg_external_out_x.value = 0
     dut.cfg_external_tile_h_actual.value = 0
     dut.cfg_external_tile_w_actual.value = 0
     dut.cfg_external_origin_h.value = 0
     dut.cfg_external_origin_w.value = 0
     dut.cfg_external_tile_in_w.value = 0
+    dut.cfg_tile_in_hw.value = 0
+    dut.cfg_kernel_eff.value = 0x00010001
+    dut.cfg_kernel_vol.value = 1
+    dut.cfg_k_depth.value = 1
+    dut.cfg_in_total_words.value = 1
+    dut.cfg_tile_tail_hw.value = 0x00010001
+    dut.cfg_tile_vol_00.value = 1
+    dut.cfg_tile_vol_01.value = 1
+    dut.cfg_tile_vol_10.value = 1
+    dut.cfg_tile_vol_11.value = 1
+    dut.cfg_pool_recip.value = 0
+    dut.cfg_rsz_scale_h.value = 0
+    dut.cfg_rsz_scale_w.value = 0
+    dut.cfg_rsz_tstep_h.value = 0
+    dut.cfg_rsz_tstep_w.value = 0
     dut.wgt_rd_data.value = 0
     dut.act_rd_data.value = 0
     dut.param_rd_data.value = 0
@@ -129,6 +146,22 @@ def set_cfg_conv2d(dut, in_c=4, out_c=4, kh=1, kw=1, out_h=1, out_w=1,
     dut.cfg_tile_num_w.value = tile_num_w
     dut.cfg_in_w.value = in_w
     dut.cfg_in_h.value = in_h
+    eff_th = tile_h if tile_h > 0 else out_h
+    eff_tw = tile_w if tile_h > 0 else out_w
+    last_th = (out_h - (tile_num_h - 1) * tile_h) if tile_h > 0 else out_h
+    last_tw = (out_w - (tile_num_w - 1) * tile_w) if tile_h > 0 else out_w
+    tih = ((tile_h - 1) * stride_h + kh) if tile_h > 0 else in_h
+    tiw = ((tile_w - 1) * stride_w + kw) if tile_h > 0 else in_w
+    dut.cfg_tile_in_hw.value = (tih << 16) | tiw
+    dut.cfg_kernel_eff.value = (kw << 16) | kh
+    dut.cfg_kernel_vol.value = (((pad_left * in_c) >> 2) << 16) | (kh * kw)
+    dut.cfg_k_depth.value = kh * kw * in_c
+    dut.cfg_in_total_words.value = (in_h * in_w * in_c) >> 2
+    dut.cfg_tile_tail_hw.value = (last_tw << 16) | last_th
+    dut.cfg_tile_vol_00.value = eff_th * eff_tw
+    dut.cfg_tile_vol_01.value = eff_th * last_tw
+    dut.cfg_tile_vol_10.value = last_th * eff_tw
+    dut.cfg_tile_vol_11.value = last_th * last_tw
 
 
 @cocotb.test()

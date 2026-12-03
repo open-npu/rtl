@@ -438,6 +438,33 @@ module tb_npu_bus_cfg;
             csr_write(12'h188, 32'd8);               // REG_POST_PARAM_CNT: 8 channels
             csr_write(12'h18C, 32'h0000_7F80);       // REG_POST_CLAMP: [-128, 127]
 
+            // Offline precomputed geometry / stride CSRs (1x1 Conv2D, 2x3x8 -> 2x3x8, tile 2x3)
+            csr_write(12'h07C, 32'h0001_0001);       // REG_KERNEL_EFF
+            csr_write(12'h080, 32'h0000_0001);       // REG_KERNEL_VOL
+            csr_write(12'h084, 32'd8);               // REG_K_DEPTH
+            csr_write(12'h088, 32'd6);               // REG_IN_HW_ELEMS
+            csr_write(12'h08C, 32'd12);              // REG_IN_TOTAL_WORDS
+            csr_write(12'h090, {16'd3, 16'd2});      // REG_TILE_TAIL_HW
+            csr_write(12'h094, 32'd6);               // REG_TILE_VOL_00
+            csr_write(12'h098, 32'd6);               // REG_TILE_VOL_01
+            csr_write(12'h09C, 32'd6);               // REG_TILE_VOL_10
+            csr_write(12'h0A0, 32'd6);               // REG_TILE_VOL_11
+            csr_write(12'h0A4, {16'd0, 16'd6});      // REG_CTRL_LOAD_CFG
+            csr_write(12'h0A8, {16'd12, 16'd12});    // REG_CTRL_2D_XFER_0
+            csr_write(12'h0AC, {16'd12, 16'd12});    // REG_CTRL_2D_XFER_1
+            csr_write(12'h0B0, (in_row_stride_bytes == 0) ? 32'd24 : in_row_stride_bytes);
+            csr_write(12'h0B4, (out_row_stride_bytes == 0) ? 32'd24 : out_row_stride_bytes);
+            csr_write(12'h0B8, 2 * ((in_row_stride_bytes == 0) ? 32'd24 : in_row_stride_bytes));
+            csr_write(12'h0BC, 2 * ((in_row_stride_bytes == 0) ? 32'd24 : in_row_stride_bytes));
+            csr_write(12'h0C0, 32'd24);
+            csr_write(12'h0C4, 32'd24);
+            csr_write(12'h0C8, 2 * ((out_row_stride_bytes == 0) ? 32'd24 : out_row_stride_bytes));
+            csr_write(12'h0CC, 32'd24);
+            csr_write(12'h0D0, {16'd6, 16'd6});
+            csr_write(12'h0D4, {16'd12, 16'd12});
+            csr_write(12'h0D8, {16'd12, 16'd12});
+            csr_write(12'h13C, {16'd2, 16'd3});      // REG_DMA_TILE_IN_HW
+
             // Launch (CTRL_START = bit 0)
             csr_write(12'h000, 32'h0000_0001);
             wait_npu_done();
@@ -566,6 +593,33 @@ module tb_npu_bus_cfg;
             csr_write(12'h180, 32'h0000_0060);       // REG_POST_CTRL: CONV_REQ
             csr_write(12'h188, 32'd8);               // REG_POST_PARAM_CNT: 8
             csr_write(12'h18C, 32'h0000_7F80);       // REG_POST_CLAMP: [-128, 127]
+
+            // Offline precomputed geometry / stride CSRs (1x1 Conv2D, 4x5x8 -> 4x5x8, tile 2x3, tail 2x2)
+            csr_write(12'h07C, 32'h0001_0001);
+            csr_write(12'h080, 32'h0000_0001);
+            csr_write(12'h084, 32'd8);
+            csr_write(12'h088, 32'd20);
+            csr_write(12'h08C, 32'd40);
+            csr_write(12'h090, {16'd2, 16'd2});
+            csr_write(12'h094, 32'd6);
+            csr_write(12'h098, 32'd4);
+            csr_write(12'h09C, 32'd6);
+            csr_write(12'h0A0, 32'd4);
+            csr_write(12'h0A4, {16'd0, 16'd6});
+            csr_write(12'h0A8, {16'd12, 16'd12});
+            csr_write(12'h0AC, {16'd12, 16'd12});
+            csr_write(12'h0B0, 32'd40);
+            csr_write(12'h0B4, 32'd40);
+            csr_write(12'h0B8, 32'd80);
+            csr_write(12'h0BC, 32'd80);
+            csr_write(12'h0C0, 32'd24);
+            csr_write(12'h0C4, 32'd24);
+            csr_write(12'h0C8, 32'd80);
+            csr_write(12'h0CC, 32'd24);
+            csr_write(12'h0D0, {16'd4, 16'd6});
+            csr_write(12'h0D4, {16'd8, 16'd12});
+            csr_write(12'h0D8, {16'd8, 16'd12});
+            csr_write(12'h13C, {16'd2, 16'd3});
 
             csr_write(12'h000, 32'h0000_0001);
             wait_npu_done();

@@ -65,8 +65,64 @@ module ctrl_addr_tb;
         .ping_pong_flag(), .db_prefetch_done(), .tile_done(1'b0),
         .cfg_act_bank_offset(16'd6144), .cfg_ofm_bank_offset(16'd6144),
         .cfg_wgt_depth(32'd0),
-        .ctrl_auto_next(1'b0), .cfg_layer_count(8'd1)
+        .ctrl_auto_next(1'b0), .cfg_layer_count(8'd1),
+        .cfg_wgt_sram_base(32'd0), .cfg_param_sram_base(32'd0),
+        .cfg_wgt_layout(1'b1),
+        .cfg_param_preloaded(1'b0), .cfg_param_bank(1'b0),
+        .cfg_next_param_en(1'b0), .cfg_next_param_addr(32'd0),
+        .cfg_next_param_words(16'd0), .cfg_next_param_bank(1'b0),
+        .cfg_dilation_h(8'd1), .cfg_dilation_w(8'd1),
+        .cfg_pool_recip(32'd0),
+        .cfg_tile_in_hw(tb_tile_in_hw),
+        .cfg_kernel_eff(tb_kernel_eff),
+        .cfg_kernel_vol(tb_kernel_vol),
+        .cfg_k_depth(32'd16),
+        .cfg_in_hw_elems({16'd0, c_in_h} * {16'd0, c_in_w}),
+        .cfg_tile_tail_hw({c_tile_w, c_tile_h}),
+        .cfg_ctrl_load_cfg(tb_load_cfg),
+        .cfg_ctrl_2d_xfer_0(tb_xfer_0),
+        .cfg_ctrl_2d_xfer_1(tb_xfer_1),
+        .cfg_ctrl_in_stride_b(c_in_stride),
+        .cfg_ctrl_out_stride_b(c_in_stride),
+        .cfg_ctrl_in_first_y(tb_first_y),
+        .cfg_ctrl_in_step_y(tb_step_y),
+        .cfg_ctrl_in_first_x(tb_first_x),
+        .cfg_ctrl_in_step_x(tb_step_x),
+        .cfg_ctrl_out_step_y(32'd0), .cfg_ctrl_out_step_x(32'd0),
+        .cfg_ctrl_out_row_w(32'd0), .cfg_ctrl_out_xfer_0(32'd0), .cfg_ctrl_out_xfer_1(32'd0),
+        .cfg_ctrl_last_wgt_w(32'd0), .cfg_ctrl_gm_xfer(32'd0),
+        .cfg_rsz_cstep_h(tb_rsz_cstep_h), .cfg_rsz_cstep_w(tb_rsz_cstep_w),
+        .cfg_super_in_xfer_0(32'd0), .cfg_super_in_xfer_1(32'd0),
+        .cfg_super_in_row_w(32'd0), .cfg_super_in_col_w(32'd0)
     );
+
+    wire [31:0] tb_eb = c_int16 ? 32'd2 : 32'd1;
+    wire [15:0] tb_kh = (c_layer_mode[3:0] == 4'd3) ? {12'd0, c_pool_cfg[3:0]} : {8'd0, c_kernel_h};
+    wire [15:0] tb_kw = (c_layer_mode[3:0] == 4'd3) ? {12'd0, c_pool_cfg[11:8]} : {8'd0, c_kernel_w};
+    wire [15:0] tb_sh = (c_layer_mode[3:0] == 4'd3) ? {12'd0, c_pool_cfg[15:12]} : {8'd0, c_stride_h};
+    wire [15:0] tb_sw = (c_layer_mode[3:0] == 4'd3) ? {12'd0, c_pool_cfg[19:16]} : {8'd0, c_stride_w};
+    wire [15:0] tb_tih = (c_layer_mode[3:0] == 4'd5) ? c_tile_h : ((c_tile_h - 16'd1) * tb_sh + tb_kh);
+    wire [15:0] tb_tiw = (c_layer_mode[3:0] == 4'd5) ? c_tile_w : ((c_tile_w - 16'd1) * tb_sw + tb_kw);
+    wire [31:0] tb_tile_in_hw = {tb_tih, tb_tiw};
+    wire [31:0] tb_kernel_eff = {tb_kw, tb_kh};
+    wire [15:0] tb_pl_w = ({8'd0, c_pad_left} * c_in_c * tb_eb[15:0]) >> 2;
+    wire [31:0] tb_kernel_vol = {tb_pl_w, tb_kh * tb_kw};
+    wire [15:0] tb_lrw = (tb_tiw * c_in_c * tb_eb[15:0]) >> 2;
+    wire [31:0] tb_load_cfg = {({8'd0, c_pad_top} * tb_lrw), tb_lrw};
+    wire [15:0] tb_r0 = tb_tih - {8'd0, c_pad_top};
+    wire [15:0] tb_c0 = tb_lrw - tb_pl_w;
+    wire [31:0] tb_xfer_0 = (c_layer_mode[3:0] == 4'd5)
+                          ? {16'd0, ((c_in_h < tb_tih ? c_in_h : tb_tih) * tb_lrw)}
+                          : {(tb_r0 * tb_lrw), (tb_r0 * tb_c0)};
+    wire [31:0] tb_xfer_1 = {(tb_tih * tb_lrw), (tb_tih * tb_c0)};
+    wire [31:0] tb_first_y = ((c_tile_h * tb_sh > {8'd0, c_pad_top}) ? (c_tile_h * tb_sh - {8'd0, c_pad_top}) : 16'd0) * c_in_stride;
+    wire [31:0] tb_step_y  = (c_tile_h * tb_sh) * c_in_stride;
+    wire [31:0] tb_first_x = ((c_tile_w * tb_sw > {8'd0, c_pad_left}) ? (c_tile_w * tb_sw - {8'd0, c_pad_left}) : 16'd0) * (c_in_c * tb_eb);
+    wire [31:0] tb_step_x  = (c_tile_w * tb_sw) * (c_in_c * tb_eb);
+    wire [63:0] tb_rcp_oh  = (c_out_h != 0) ? ((64'h00FF_FFFF_FFFF / c_out_h) + 64'd1) : 64'd0;
+    wire [63:0] tb_rcp_ow  = (c_out_w != 0) ? ((64'h00FF_FFFF_FFFF / c_out_w) + 64'd1) : 64'd0;
+    wire [63:0] tb_rsz_cstep_h = c_tile_h * c_in_h * tb_rcp_oh;
+    wire [63:0] tb_rsz_cstep_w = c_tile_w * c_in_w * tb_rcp_ow;
 
     integer ty, tx;
     integer fh;

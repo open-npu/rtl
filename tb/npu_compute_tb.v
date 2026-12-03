@@ -144,8 +144,31 @@ module npu_compute_tb #(
     );
 
     // ═══════════════════════════════════════════════════════════════════
-    // Compute Micro-Sequencer
+    // Compute Micro-Sequencer (with TB-computed offline geometry wires)
     // ═══════════════════════════════════════════════════════════════════
+    wire [31:0] tb_eb     = cfg_int16 ? 32'd2 : 32'd1;
+    wire [15:0] tb_kh_eff = {8'd0, cfg_kernel_h};
+    wire [15:0] tb_kw_eff = {8'd0, cfg_kernel_w};
+    wire [15:0] tb_ntap   = tb_kh_eff * tb_kw_eff;
+    wire [15:0] tb_pl_w   = ({8'd0, cfg_pad_left} * cfg_in_c * tb_eb[15:0]) >> 2;
+    wire [31:0] tb_k_depth = {16'd0, tb_ntap} * {16'd0, cfg_in_c};
+    wire [31:0] tb_in_tot_w = ({16'd0, cfg_in_h} * {16'd0, cfg_in_w} * {16'd0, cfg_in_c} * tb_eb) >> 2;
+    wire [15:0] tb_eff_th = (cfg_tile_h != 16'd0) ? cfg_tile_h : cfg_out_h;
+    wire [15:0] tb_eff_tw = (cfg_tile_h != 16'd0) ? cfg_tile_w : cfg_out_w;
+    wire [15:0] tb_nh     = (cfg_tile_h != 16'd0 && cfg_tile_num_h != 16'd0) ? cfg_tile_num_h : 16'd1;
+    wire [15:0] tb_nw     = (cfg_tile_h != 16'd0 && cfg_tile_num_w != 16'd0) ? cfg_tile_num_w : 16'd1;
+    wire [15:0] tb_raw_lth = (cfg_tile_h != 16'd0) ? (cfg_out_h - (tb_nh - 16'd1) * cfg_tile_h) : cfg_out_h;
+    wire [15:0] tb_raw_ltw = (cfg_tile_h != 16'd0) ? (cfg_out_w - (tb_nw - 16'd1) * cfg_tile_w) : cfg_out_w;
+    wire [15:0] tb_last_th = (tb_raw_lth == 16'd0 || tb_raw_lth > tb_eff_th) ? tb_eff_th : tb_raw_lth;
+    wire [15:0] tb_last_tw = (tb_raw_ltw == 16'd0 || tb_raw_ltw > tb_eff_tw) ? tb_eff_tw : tb_raw_ltw;
+    wire [31:0] tb_vol_ch  = (cfg_op_type == 8'd4) ? {16'd0, cfg_out_c}
+                           : (cfg_op_type == 8'd7) ? {16'd0, cfg_in_c} : 32'd1;
+    wire [15:0] tb_tih = (cfg_tile_h == 16'd0) ? cfg_in_h
+                       : (cfg_op_type == 8'd4 || cfg_op_type == 8'd7) ? cfg_tile_h
+                       : ((cfg_tile_h - 16'd1) * {8'd0, cfg_stride_h} + tb_kh_eff);
+    wire [15:0] tb_tiw = (cfg_tile_h == 16'd0) ? cfg_in_w
+                       : (cfg_op_type == 8'd4 || cfg_op_type == 8'd7) ? cfg_tile_w
+                       : ((cfg_tile_w - 16'd1) * {8'd0, cfg_stride_w} + tb_kw_eff);
 
     npu_compute #(
         .ARRAY_SIZE   (ARRAY_SIZE),
@@ -164,6 +187,7 @@ module npu_compute_tb #(
         .db_prefetch_done(db_prefetch_done),
         .cfg_single_tile_en(1'b0),
         .cfg_external_tile_y(16'd0), .cfg_external_tile_x(16'd0),
+        .cfg_external_out_y(16'd0), .cfg_external_out_x(16'd0),
         .cfg_external_tile_h_actual(16'd0),
         .cfg_external_tile_w_actual(16'd0),
         .cfg_external_origin_en(1'b0),
@@ -188,6 +212,19 @@ module npu_compute_tb #(
         .cfg_pool_cfg(32'd0), .cfg_resize_cfg(32'd0),
         .cfg_concat_cfg(32'd0),
         .cfg_2d_load(1'b0),
+        .cfg_tile_in_hw({tb_tih, tb_tiw}),
+        .cfg_kernel_eff({tb_kw_eff, tb_kh_eff}),
+        .cfg_kernel_vol({tb_pl_w, tb_ntap}),
+        .cfg_k_depth(tb_k_depth),
+        .cfg_in_total_words(tb_in_tot_w),
+        .cfg_tile_tail_hw({tb_last_tw, tb_last_th}),
+        .cfg_tile_vol_00({16'd0, tb_eff_th} * {16'd0, tb_eff_tw} * tb_vol_ch),
+        .cfg_tile_vol_01({16'd0, tb_eff_th} * {16'd0, tb_last_tw} * tb_vol_ch),
+        .cfg_tile_vol_10({16'd0, tb_last_th} * {16'd0, tb_eff_tw} * tb_vol_ch),
+        .cfg_tile_vol_11({16'd0, tb_last_th} * {16'd0, tb_last_tw} * tb_vol_ch),
+        .cfg_pool_recip(32'd0),
+        .cfg_rsz_scale_h(64'd0), .cfg_rsz_scale_w(64'd0),
+        .cfg_rsz_tstep_h(64'd0), .cfg_rsz_tstep_w(64'd0),
         // SRAM
         .wgt_rd_en(wgt_rd_en), .wgt_rd_addr(wgt_rd_addr), .wgt_rd_data(wgt_rd_data),
         .act_rd_en(act_rd_en), .act_rd_addr(act_rd_addr), .act_rd_data(act_rd_data),

@@ -12,14 +12,18 @@ from cocotb.triggers import RisingEdge, Timer, ReadOnly
 # ═══════════════════════════════════════════════════════════════════════
 
 
+from utils.wishbone import OfflineCsrSync
+
+
 class WbSlave:
     """Wishbone B4 single-cycle master driver for npu_top's slave port."""
 
     def __init__(self, dut, clk):
         self.dut = dut
         self.clk = clk
+        self._offline_sync = OfflineCsrSync(dut)
 
-    async def write(self, addr, data, sel=0xF):
+    async def _raw_write(self, addr, data, sel=0xF):
         self.dut.wb_slv_cyc_i.value = 1
         self.dut.wb_slv_stb_i.value = 1
         self.dut.wb_slv_we_i.value = 1
@@ -37,6 +41,10 @@ class WbSlave:
         self.dut.wb_slv_cyc_i.value = 0
         self.dut.wb_slv_stb_i.value = 0
         await RisingEdge(self.clk)
+
+    async def write(self, addr, data, sel=0xF):
+        await self._offline_sync.maybe_sync_before_write(addr, data, sel, self._raw_write)
+        await self._raw_write(addr, data, sel)
 
     async def read(self, addr):
         self.dut.wb_slv_cyc_i.value = 1

@@ -44,8 +44,12 @@ async def setup(dut):
     await reset(dut)
 
 
-async def wb_slv_write(dut, addr, data, sel=0xF):
-    """Single Wishbone slave write with timeout."""
+from utils.wishbone import OfflineCsrSync
+
+_WB_PROTO_SYNC = {}
+
+
+async def _wb_slv_raw_write(dut, addr, data, sel=0xF):
     dut.wb_slv_cyc_i.value = 1
     dut.wb_slv_stb_i.value = 1
     dut.wb_slv_we_i.value = 1
@@ -61,6 +65,15 @@ async def wb_slv_write(dut, addr, data, sel=0xF):
     dut.wb_slv_cyc_i.value = 0
     dut.wb_slv_stb_i.value = 0
     await RisingEdge(dut.clk)
+
+
+async def wb_slv_write(dut, addr, data, sel=0xF):
+    """Single Wishbone slave write with timeout (and offline CSR sync on START)."""
+    sync = _WB_PROTO_SYNC.setdefault(id(dut), OfflineCsrSync(dut))
+    await sync.maybe_sync_before_write(
+        addr, data, sel, lambda a, d, s=0xF: _wb_slv_raw_write(dut, a, d, s)
+    )
+    await _wb_slv_raw_write(dut, addr, data, sel)
 
 
 async def wb_slv_read(dut, addr):

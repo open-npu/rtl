@@ -58,7 +58,29 @@ module npu_ctrl_base_tb;
         .db_prefetch_done(), .ctrl_store_phase(), .tile_done(1'b0),
         .cfg_act_bank_offset(16'd4096), .cfg_ofm_bank_offset(16'd6144),
         .cfg_wgt_depth(32'd0),
-        .ctrl_auto_next(1'b0), .cfg_layer_count(8'd0)
+        .ctrl_auto_next(1'b0), .cfg_layer_count(8'd0),
+        .cfg_pool_recip(32'd0),
+        .cfg_tile_in_hw({16'd1, 16'd1}),
+        .cfg_kernel_eff(32'h0001_0001),
+        .cfg_kernel_vol(32'd1),
+        .cfg_k_depth(32'd1),
+        .cfg_in_hw_elems(32'd1),
+        .cfg_tile_tail_hw({16'd1, 16'd1}),
+        .cfg_ctrl_load_cfg(32'd1),
+        .cfg_ctrl_2d_xfer_0(32'h0001_0001),
+        .cfg_ctrl_2d_xfer_1(32'h0001_0001),
+        .cfg_ctrl_in_stride_b(32'd4),
+        .cfg_ctrl_out_stride_b(32'd4),
+        .cfg_ctrl_in_first_y(32'd0), .cfg_ctrl_in_step_y(32'd0),
+        .cfg_ctrl_in_first_x(32'd0), .cfg_ctrl_in_step_x(32'd0),
+        .cfg_ctrl_out_step_y(32'd0), .cfg_ctrl_out_step_x(32'd0),
+        .cfg_ctrl_out_row_w(32'h0001_0001),
+        .cfg_ctrl_out_xfer_0(32'h0001_0001),
+        .cfg_ctrl_out_xfer_1(32'h0001_0001),
+        .cfg_ctrl_last_wgt_w(32'd0), .cfg_ctrl_gm_xfer(32'd0),
+        .cfg_rsz_cstep_h(64'd0), .cfg_rsz_cstep_w(64'd0),
+        .cfg_super_in_xfer_0(32'd0), .cfg_super_in_xfer_1(32'd0),
+        .cfg_super_in_row_w(32'd0), .cfg_super_in_col_w(32'd0)
     );
 
     task pulse_dma_done;

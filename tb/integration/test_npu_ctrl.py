@@ -85,6 +85,35 @@ async def init_dut(dut):
     dut.st_dma_en.value = 0
     dut.st_dma_busy.value = 0
     dut.st_dma_done.value = 0
+    dut.cfg_pool_recip.value = 0
+    dut.cfg_tile_in_hw.value = (8 << 16) | 8
+    dut.cfg_kernel_eff.value = 0x00010001
+    dut.cfg_kernel_vol.value = 1
+    dut.cfg_k_depth.value = 16
+    dut.cfg_in_hw_elems.value = 64
+    dut.cfg_tile_tail_hw.value = (8 << 16) | 8
+    dut.cfg_ctrl_load_cfg.value = 32
+    dut.cfg_ctrl_2d_xfer_0.value = (256 << 16) | 256
+    dut.cfg_ctrl_2d_xfer_1.value = (256 << 16) | 256
+    dut.cfg_ctrl_in_stride_b.value = 128
+    dut.cfg_ctrl_out_stride_b.value = 128
+    dut.cfg_ctrl_in_first_y.value = 0
+    dut.cfg_ctrl_in_step_y.value = 0
+    dut.cfg_ctrl_in_first_x.value = 0
+    dut.cfg_ctrl_in_step_x.value = 0
+    dut.cfg_ctrl_out_step_y.value = 0
+    dut.cfg_ctrl_out_step_x.value = 0
+    dut.cfg_ctrl_out_row_w.value = (32 << 16) | 32
+    dut.cfg_ctrl_out_xfer_0.value = (256 << 16) | 256
+    dut.cfg_ctrl_out_xfer_1.value = (256 << 16) | 256
+    dut.cfg_ctrl_last_wgt_w.value = 0
+    dut.cfg_ctrl_gm_xfer.value = 0
+    dut.cfg_rsz_cstep_h.value = 0
+    dut.cfg_rsz_cstep_w.value = 0
+    dut.cfg_super_in_xfer_0.value = 0
+    dut.cfg_super_in_xfer_1.value = 0
+    dut.cfg_super_in_row_w.value = 0
+    dut.cfg_super_in_col_w.value = 0
 
     for _ in range(5):
         await RisingEdge(dut.clk)
