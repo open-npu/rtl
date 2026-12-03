@@ -514,6 +514,10 @@ module npu_compute #(
     reg [15:0] grp_oh, grp_ow;
     reg [15:0] gp_oh [0:7];
     reg [15:0] gp_ow [0:7];
+    reg [4:0]  ga_pv;
+    reg        row_grp_pf;
+    reg [4:0]  pf_pv;
+    reg [15:0] pf_oh, pf_ow;
     reg [15:0] ga_fh, ga_fw;   // issuer's spatial tap
     reg [15:0] ga_fh0, ga_fw0; // spatial tap the chunk starts at
     reg [15:0] ga_next_fh0, ga_next_fw0; // next chunk's starting (fh, fw)
@@ -775,6 +779,37 @@ module npu_compute #(
     wire [15:0] grp_room_w   = out_tile_w - sp_ow;
     wire [4:0]  grp_pv_w     = (row_dw && (grp_room_w < {11'd0, grp_pv_raw_w}))
                              ? grp_room_w[4:0] : grp_pv_raw_w;
+    wire [19:0] grp_w8_w     = {1'b0, out_tile_w, 3'b000};
+    wire [19:0] grp_w4_w     = {2'd0, out_tile_w, 2'b00};
+    wire [19:0] grp_w2_w     = {3'd0, out_tile_w, 1'b0};
+    wire [19:0] grp_w1_w     = {4'd0, out_tile_w};
+    wire [15:0] gp_nx_oh_w [0:7];
+    wire [15:0] gp_nx_ow_w [0:7];
+    wire [15:0] sp_nx_oh_w, sp_nx_ow_w;
+    genvar gq;
+    generate
+        for (gq = 0; gq < 9; gq = gq + 1) begin : g_grp_nx_coords
+            wire [4:0]  q_eff_w  = (gq == 8) ? grp_pv_w
+                                 : (gq == 0) ? 5'd0
+                                 : ((grp_pv_w < gq[4:0]) ? grp_pv_w : gq[4:0]);
+            wire [19:0] ow_sum_w = {4'd0, sp_ow} + {15'd0, q_eff_w};
+            wire        qb3_w    = (ow_sum_w >= grp_w8_w);
+            wire [19:0] qr3_w    = qb3_w ? (ow_sum_w - grp_w8_w) : ow_sum_w;
+            wire        qb2_w    = (qr3_w >= grp_w4_w);
+            wire [19:0] qr2_w    = qb2_w ? (qr3_w - grp_w4_w) : qr3_w;
+            wire        qb1_w    = (qr2_w >= grp_w2_w);
+            wire [19:0] qr1_w    = qb1_w ? (qr2_w - grp_w2_w) : qr2_w;
+            wire        qb0_w    = (qr1_w >= grp_w1_w);
+            wire [19:0] qr0_w    = qb0_w ? (qr1_w - grp_w1_w) : qr1_w;
+            if (gq < 8) begin : g_pix
+                assign gp_nx_oh_w[gq] = sp_oh + {12'd0, qb3_w, qb2_w, qb1_w, qb0_w};
+                assign gp_nx_ow_w[gq] = qr0_w[15:0];
+            end else begin : g_sp
+                assign sp_nx_oh_w = sp_oh + {12'd0, qb3_w, qb2_w, qb1_w, qb0_w};
+                assign sp_nx_ow_w = qr0_w[15:0];
+            end
+        end
+    endgenerate
 
     wire [8:0]  pv_tgt_w     = cfg_int16 ? 9'd128
                              : (pool_vec_multi ? {cfg_out_c[6:0], 2'b00} : 9'd256);
@@ -976,13 +1011,16 @@ module npu_compute #(
     wire        giss_h_oob_w   = (giss_ih_w < 0) || (giss_ih_w >= $signed({1'b0, cfg_in_h}));
     wire        giss_w_oob_hi  = (giss_iw_w >= $signed({1'b0, cfg_in_w}));
     wire        giss_w_oob_lo  = (giss_iw_w < 0);
-    wire        giss_c1_run_w  = !row_dw && !row_slice && !cfg_int16
-                              && (cfg_in_c == 16'd1) && (cfg_dilation_w == 8'd1);
+    wire        giss_fw_run_w  = !row_dw && !row_slice
+                               && (cfg_dilation_w == 8'd1)
+                               && (cfg_in_c <= (cfg_int16 ? 16'd8 : 16'd16));
     wire signed [31:0] giss_dw_rem_raw = $signed({27'd0, row_pv}) - $signed({27'd0, ga_p});
     wire signed [31:0] giss_dw_rem_w   = (giss_dw_rem_raw < 32'sd1) ? 32'sd1 : giss_dw_rem_raw;
     wire signed [31:0] giss_c1_kw_rem  = $signed({24'd0, cfg_kernel_w}) - $signed({16'd0, ga_fw});
     wire signed [31:0] giss_c1_tp_rem  = $signed({16'd0, ga_tpc}) - $signed({16'd0, ga_t});
-    wire signed [31:0] giss_c1_rem_w   = (giss_c1_kw_rem > giss_c1_tp_rem) ? giss_c1_tp_rem : giss_c1_kw_rem;
+    wire signed [31:0] giss_c1_rem0    = (giss_c1_kw_rem > giss_c1_tp_rem) ? giss_c1_tp_rem : giss_c1_kw_rem;
+    wire signed [31:0] giss_fw_max_w   = (cfg_in_c > 16'd8) ? 32'sd4 : 32'sd8;
+    wire signed [31:0] giss_c1_rem_w   = (giss_c1_rem0 > giss_fw_max_w) ? giss_fw_max_w : giss_c1_rem0;
     wire signed [31:0] giss_rem_w      = row_dw ? giss_dw_rem_w : giss_c1_rem_w;
     wire signed [31:0] giss_niw_w      = -giss_iw_w;
     wire signed [31:0] giss_inb_w      = $signed({1'b0, cfg_in_w}) - giss_iw_w;
@@ -993,13 +1031,13 @@ module npu_compute #(
     wire        giss_is_pad_w  = giss_h_oob_w || giss_w_oob_hi || giss_w_oob_lo;
     wire        dw_contig_pix_w = row_dw && !dw_col_mode && (cfg_stride_w == 8'd1)
                                && (oc_group == 16'd0) && ({9'd0, row_nch} == cfg_in_c);
-    wire [4:0]  giss_step_new  = (dw_contig_pix_w || giss_c1_run_w)
+    wire [4:0]  giss_step_new  = (dw_contig_pix_w || giss_fw_run_w)
                                ? giss_run_step
                                : ((row_dw && !dw_col_mode && giss_h_oob_w) ? giss_dw_rem_w[4:0] : 5'd1);
-    wire [10:0] giss_dw_nelt_w = mul7x4(row_nch, giss_step_new[3:0]);
-    wire [15:0] giss_nelt_new  = row_dw ? {5'd0, giss_dw_nelt_w}
-                               : (giss_c1_run_w ? {11'd0, giss_step_new}
-                                  : (row_slice ? ga_nch : cfg_in_c));
+    wire [6:0]  giss_mul_c_w   = row_dw ? row_nch : cfg_in_c[6:0];
+    wire [10:0] giss_dw_nelt_w = mul7x4(giss_mul_c_w, giss_step_new[3:0]);
+    wire [15:0] giss_nelt_new  = (row_dw || giss_fw_run_w) ? {5'd0, giss_dw_nelt_w}
+                               : (row_slice ? ga_nch : cfg_in_c);
     wire [10:0] giss_dw_base_w = mul7x4(row_nch, ga_p[3:0]);
     wire [6:0]  giss_base_new  = row_dw ? giss_dw_base_w[6:0] : 7'd0;
     wire        giss_tend_new  = row_dw ? ({11'd0, ga_p} + {11'd0, giss_step_new} >= {11'd0, row_pv}) : 1'b1;
@@ -1459,6 +1497,11 @@ module npu_compute #(
             end
             ga_on <= 1'b0;
             ga_busy <= 1'b0;
+            ga_pv <= 5'd1;
+            row_grp_pf <= 1'b0;
+            pf_pv <= 5'd1;
+            pf_oh <= 16'd0;
+            pf_ow <= 16'd0;
             row_slice <= 1'b0;
             ga_f_vld <= 2'd0;
             ga_f_cend <= 2'd0;
@@ -1751,7 +1794,7 @@ module npu_compute #(
                                     ga_t  <= 16'd0;
                                     ga_fh <= ga_fh0;
                                     ga_fw <= ga_fw0;
-                                    if (ga_p + 5'd1 >= row_pv)
+                                    if (ga_p + 5'd1 >= ga_pv)
                                         ga_busy <= 1'b0;
                                     else
                                         ga_p <= ga_p + 5'd1;
@@ -2110,6 +2153,7 @@ module npu_compute #(
                         ga_busy    <= 1'b0;
                         ga_bank    <= 1'b0;
                         ga_f_vld   <= 2'd0;
+                        row_grp_pf <= 1'b0;
                         ks0_tap_r  <= 16'd0;
                         ks0_ch_r   <= 16'd0;
                         ks0_fh_r   <= 16'd0;
@@ -2209,51 +2253,11 @@ module npu_compute #(
             // Start a new group of P output pixels.
             S_ROW_GRP: begin : row_grp
                 integer q;
-                reg [4:0]  q_eff;
-                reg [19:0] ow_sum, w8, w4, w2, w1, r3, r2, r1, r0;
-                reg        b3, b2, b1, b0;
-                w8 = {1'b0, out_tile_w, 3'b000};
-                w4 = {2'd0, out_tile_w, 2'b00};
-                w2 = {3'd0, out_tile_w, 1'b0};
-                w1 = {4'd0, out_tile_w};
-                row_pv <= grp_pv_w;
-                grp_oh <= sp_oh;
-                grp_ow <= sp_ow;
-                for (q = 0; q < 8; q = q + 1) begin
-                    q_eff  = (q == 0) ? 5'd0 : ((grp_pv_w < q[4:0]) ? grp_pv_w : q[4:0]);
-                    ow_sum = {4'd0, sp_ow} + {15'd0, q_eff};
-                    b3     = (ow_sum >= w8);
-                    r3     = b3 ? (ow_sum - w8) : ow_sum;
-                    b2     = (r3 >= w4);
-                    r2     = b2 ? (r3 - w4) : r3;
-                    b1     = (r2 >= w2);
-                    r1     = b1 ? (r2 - w2) : r2;
-                    b0     = (r1 >= w1);
-                    r0     = b0 ? (r1 - w1) : r1;
-                    gp_oh[q] <= sp_oh + {12'd0, b3, b2, b1, b0};
-                    gp_ow[q] <= r0[15:0];
-                end
-                // Depthwise advances sp itself in S_ROW_PUSH, by the whole
-                // packed group, and comes back here for the next one.
-                if (!row_dw) begin
-                    ow_sum = {4'd0, sp_ow} + {15'd0, grp_pv_w};
-                    b3     = (ow_sum >= w8);
-                    r3     = b3 ? (ow_sum - w8) : ow_sum;
-                    b2     = (r3 >= w4);
-                    r2     = b2 ? (r3 - w4) : r3;
-                    b1     = (r2 >= w2);
-                    r1     = b1 ? (r2 - w2) : r2;
-                    b0     = (r1 >= w1);
-                    r0     = b0 ? (r1 - w1) : r1;
-                    sp_oh <= sp_oh + {12'd0, b3, b2, b1, b0};
-                    sp_ow <= r0[15:0];
-                    px_remaining <= px_remaining - {11'd0, grp_pv_w};
-                end
                 row_ki  <= row_kslice ? row_ks0 : 16'd0;
                 row_kc0 <= row_kslice ? row_ks0 : 16'd0;
 `ifdef DBG_ROW
-                $display("[ROWGRP] t=%0t sp=(%0d,%0d) pv=%0d pix=%0d psh=%0d bsh=%0d tpc=%0d ntap=%0d klen=%0d nch=%0d pxrem=%0d otw=%0d",
-                         $time, sp_oh, sp_ow, grp_pv_w, row_pix, row_pix_sh, row_bank_sh, row_tpc, row_ntap, row_klen, row_nch, px_remaining, out_tile_w);
+                $display("[ROWGRP] t=%0t sp=(%0d,%0d) pv=%0d pix=%0d psh=%0d bsh=%0d tpc=%0d ntap=%0d klen=%0d nch=%0d pxrem=%0d otw=%0d pf=%0d",
+                         $time, sp_oh, sp_ow, grp_pv_w, row_pix, row_pix_sh, row_bank_sh, row_tpc, row_ntap, row_klen, row_nch, px_remaining, out_tile_w, row_grp_pf);
 `endif
                 // Conv re-streams the weights per pixel group unless the whole
                 // group already fits the ring.
@@ -2268,48 +2272,73 @@ module npu_compute #(
                     wst_f_kend   <= 2'd0;
                     wst_on       <= 1'b1;
                 end
-                if (row_dw) begin
-                    ga_t        <= 16'd0;
-                    gs_t        <= 16'd0;
-                    ga_fh       <= 16'd0;
-                    ga_fw       <= 16'd0;
-                    gs_e        <= 16'd0;
-                    gs_left     <= 16'd0;
-                    ga_f_vld    <= 2'd0;
-                    ga_f_cend   <= 2'd0;
-                    ga_p        <= 5'd0;
-                    ga_left     <= 16'd0;
-                    ga_oh       <= sp_oh;
-                    ga_ow       <= sp_ow;
-                    ga_ic_col   <= 16'd0;
-                    ga_col_done <= 1'b0;
-                    dw_col_iss  <= 16'd0;
-                    dw_col_smp  <= 16'd0;
-                    dw_col_mac  <= 16'd0;
-                    dw_mac_fw   <= 2'd0;
-                    dw_mac_fh   <= 2'd0;
-                    dw_mac_seq  <= 16'd0;
-                    ga_on       <= 1'b1;
-                    state       <= S_ROW_MAC;
-                    mac_kend    <= row_klen;
+                if (row_grp_pf) begin
+                    row_grp_pf <= 1'b0;
+                    row_pv     <= pf_pv;
+                    grp_oh     <= pf_oh;
+                    grp_ow     <= pf_ow;
+                    state      <= S_ROW_FILL;
                 end else begin
-                    if (row_slice)
-                        row_start_slice(row_kslice ? row_ks0 : 16'd0,
-                                        row_kslice ? ks0_tap_r : 16'd0,
-                                        row_kslice ? ks0_ch_r  : 16'd0,
-                                        row_kslice ? ks0_fh_r  : 16'd0,
-                                        row_kslice ? ks0_fw_r  : 16'd0,
-                                        1'b0);
-                    else
-                        row_start_chunk(16'd0, 16'd0, 16'd0, 1'b0);
-                    state <= S_ROW_FILL;
+                    row_pv <= grp_pv_w;
+                    ga_pv  <= grp_pv_w;
+                    grp_oh <= sp_oh;
+                    grp_ow <= sp_ow;
+                    for (q = 0; q < 8; q = q + 1) begin
+                        gp_oh[q] <= gp_nx_oh_w[q];
+                        gp_ow[q] <= gp_nx_ow_w[q];
+                    end
+                    // Depthwise advances sp itself in S_ROW_PUSH, by the whole
+                    // packed group, and comes back here for the next one.
+                    if (!row_dw) begin
+                        sp_oh        <= sp_nx_oh_w;
+                        sp_ow        <= sp_nx_ow_w;
+                        px_remaining <= px_remaining - {11'd0, grp_pv_w};
+                    end
+                    if (row_dw) begin
+                        ga_t        <= 16'd0;
+                        gs_t        <= 16'd0;
+                        ga_fh       <= 16'd0;
+                        ga_fw       <= 16'd0;
+                        gs_e        <= 16'd0;
+                        gs_left     <= 16'd0;
+                        ga_f_vld    <= 2'd0;
+                        ga_f_cend   <= 2'd0;
+                        ga_p        <= 5'd0;
+                        ga_left     <= 16'd0;
+                        ga_oh       <= sp_oh;
+                        ga_ow       <= sp_ow;
+                        ga_ic_col   <= 16'd0;
+                        ga_col_done <= 1'b0;
+                        dw_col_iss  <= 16'd0;
+                        dw_col_smp  <= 16'd0;
+                        dw_col_mac  <= 16'd0;
+                        dw_mac_fw   <= 2'd0;
+                        dw_mac_fh   <= 2'd0;
+                        dw_mac_seq  <= 16'd0;
+                        ga_on       <= 1'b1;
+                        state       <= S_ROW_MAC;
+                        mac_kend    <= row_klen;
+                    end else begin
+                        if (row_slice)
+                            row_start_slice(row_kslice ? row_ks0 : 16'd0,
+                                            row_kslice ? ks0_tap_r : 16'd0,
+                                            row_kslice ? ks0_ch_r  : 16'd0,
+                                            row_kslice ? ks0_fh_r  : 16'd0,
+                                            row_kslice ? ks0_fw_r  : 16'd0,
+                                            1'b0);
+                        else
+                            row_start_chunk(16'd0, 16'd0, 16'd0, 1'b0);
+                        state <= S_ROW_FILL;
+                    end
                 end
             end
 
             // Wait for the chunk the gather is filling, then hand it to the
-            // MAC and immediately start prefetching the next one.
+            // MAC and immediately start prefetching the next chunk (or next
+            // pixel group's chunk 0 across group boundaries).
             S_ROW_FILL: begin
-                if (!ga_busy && ga_f_vld == 2'd0 && gs_p >= row_pv) begin : row_swap
+                if (!ga_busy && ga_f_vld == 2'd0 && gs_p >= ga_pv) begin : row_swap
+                    integer q;
                     reg [15:0] tv, t0, k1;
                     if (row_slice) begin
                         mac_bank <= ga_bank;
@@ -2317,10 +2346,24 @@ module npu_compute #(
                         mac_kend <= ga_k0 + ga_nch;
                         k1 = ga_k0 + ga_nch;
                         ga_bank  <= ~ga_bank;
-                        if (k1 < (row_kslice ? row_ksend : row_klen))
+                        if (k1 < (row_kslice ? row_ksend : row_klen)) begin
                             row_start_slice(k1, ga_next_tap, ga_next_ch,
                                             ga_next_fh, ga_next_fw, ~ga_bank);
-                        else
+                        end else if (!row_kslice && (px_remaining != 16'd0)) begin
+                            for (q = 0; q < 8; q = q + 1) begin
+                                gp_oh[q] <= gp_nx_oh_w[q];
+                                gp_ow[q] <= gp_nx_ow_w[q];
+                            end
+                            pf_pv        <= grp_pv_w;
+                            pf_oh        <= sp_oh;
+                            pf_ow        <= sp_ow;
+                            ga_pv        <= grp_pv_w;
+                            row_grp_pf   <= 1'b1;
+                            sp_oh        <= sp_nx_oh_w;
+                            sp_ow        <= sp_nx_ow_w;
+                            px_remaining <= px_remaining - {11'd0, grp_pv_w};
+                            row_start_slice(16'd0, 16'd0, 16'd0, 16'd0, 16'd0, ~ga_bank);
+                        end else
                             ga_on <= 1'b0;
                     end else begin : row_chunk_k_blk
                         reg [15:0] tv_inc;
@@ -2339,6 +2382,20 @@ module npu_compute #(
                         if (t0 + tv < row_ntap) begin
                             row_start_chunk(t0 + tv, ga_next_fh0, ga_next_fw0, ~ga_bank);
                             ga_k_base <= ga_k_base + tv_inc;
+                        end else if (!row_kslice && (px_remaining != 16'd0)) begin
+                            for (q = 0; q < 8; q = q + 1) begin
+                                gp_oh[q] <= gp_nx_oh_w[q];
+                                gp_ow[q] <= gp_nx_ow_w[q];
+                            end
+                            pf_pv        <= grp_pv_w;
+                            pf_oh        <= sp_oh;
+                            pf_ow        <= sp_ow;
+                            ga_pv        <= grp_pv_w;
+                            row_grp_pf   <= 1'b1;
+                            sp_oh        <= sp_nx_oh_w;
+                            sp_ow        <= sp_nx_ow_w;
+                            px_remaining <= px_remaining - {11'd0, grp_pv_w};
+                            row_start_chunk(16'd0, 16'd0, 16'd0, ~ga_bank);
                         end else
                             ga_on <= 1'b0;
                     end
@@ -2370,7 +2427,7 @@ module npu_compute #(
                               : ((row_ki + 16'd1 >= (row_kslice ? row_ksend : row_klen))
                                  && !(row_kslice && row_ksend < row_klen));
                     is_last_m = row_dw ? (px_remaining <= {11'd0, row_pv})
-                              : (px_remaining == 16'd0);
+                              : ((px_remaining == 16'd0) && !row_grp_pf);
                     for (l = 0; l < 8; l = l + 1)
                         pix_act[l] = abuf_b[mac_koff_w[5:0]][(((({10'd0, mac_bank} << row_pix_sh) + l[10:0]) << row_bank_sh) + mac_koff_w[10:0]) >> 6];
                     for (l = 0; l < 32; l = l + 1)
@@ -2492,7 +2549,7 @@ module npu_compute #(
                     nlane_p   = row_nlane_w;
                     nbeats_p  = (nlane_p == 11'd0) ? 4'd1 : ((nlane_p + 11'd15) >> 4);
                     is_last_p = row_dw ? (px_remaining <= {11'd0, row_pv})
-                              : (px_remaining == 16'd0);
+                              : ((px_remaining == 16'd0) && !row_grp_pf);
                     for (l = 0; l < ROW_N; l = l + 1)
                         racc_sh[l] <= (l[10:0] < nlane_p) ? racc[l] : {ACC_W{1'b0}};
                     bg_push_on  <= 1'b1;
