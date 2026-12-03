@@ -1865,6 +1865,37 @@ async def test_pool_avg_global_8x8(dut):
     dut._log.info("Global AvgPool 8x8 PASSED bit-exact")
 
 
+@cocotb.test()
+async def test_pool_avg_global_stream(dut):
+    """Vectorized 64-ch slice streaming Global AvgPool 7x7x1024 -> 1x1x1024 (INT8, param reload)."""
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset(dut)
+
+    wb = WbSlave(dut, dut.clk)
+    mem = WbMasterMem(dut, dut.clk)
+    cocotb.start_soon(mem.run())
+
+    meta, data = gen_pooling_test(
+        mode='avg', pool_h=7, pool_w=7, pool_sh=7, pool_sw=7,
+        in_h=7, in_w=7, in_c=1024, global_pool=True, seed=65,
+    )
+    mem.populate(POOL_IN_ADDR, data['input_words'])
+    mem.populate(POOL_PARAM_ADDR, data['param_words'])
+
+    await program_pooling_layer(wb, meta, data)
+    done = await run_layer_and_wait(wb, dut, timeout=200000)
+    assert done, "Streaming Global AvgPool 7x7x1024 did not complete"
+
+    mismatches = []
+    for i in range(meta['n_output_words']):
+        got = mem.mem.get(POOL_OUT_ADDR + i * 4, None)
+        exp = int(data['output_words'][i])
+        if got != exp:
+            mismatches.append((i, exp, got))
+    assert not mismatches, f"Streaming GlobalPool mismatches: {mismatches[:10]}"
+    dut._log.info(f"Streaming Global AvgPool 7x7x1024 PASSED: {meta['n_output_words']} words bit-exact")
+
+
 # ═══════════════════════════════════════════════════════════════════════
 # Test: MaxPool 2x2 stride 2, INT16
 # ═══════════════════════════════════════════════════════════════════════

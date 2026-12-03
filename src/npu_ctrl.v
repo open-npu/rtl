@@ -428,6 +428,42 @@ module npu_ctrl #(
     wire [31:0] row_group_words = shared_dense_wgt_words;
     wire [31:0] init_ks_elems   = (dense_k_elems > {16'd0, row_ks_cap})
                                 ? {16'd0, row_ks_cap} : dense_k_elems;
+    // ─── Fusion control bits & op-type decode ───
+    wire fuse_start = cfg_dma_ctrl[1];
+    wire fuse_mid   = cfg_dma_ctrl[2];
+    wire fuse_end   = cfg_dma_ctrl[3];
+    wire skip_act_load = (fuse_mid | fuse_end) & (cfg_tile_h == 16'd0);
+    wire skip_store    = (fuse_start | fuse_mid) & (cfg_tile_h == 16'd0);
+    wire is_add_op     = (cfg_layer_mode[3:0] == 4'd4);
+    wire is_concat_op  = (cfg_layer_mode[3:0] == 4'd7);
+
+    // ─── DW / Global-Pool slice-streaming detect ───
+    localparam integer ASZ_SH = $clog2(`ARRAY_SIZE);
+    wire [31:0] in_hw_elems      = cfg_in_hw_elems;
+    wire        dw_stream        = (cfg_layer_mode[3:0] == 4'd1) && (cfg_tile_h == 16'd0)
+                                && ({8'd0, cfg_kernel_h} == cfg_in_h)
+                                && ({8'd0, cfg_kernel_w} == cfg_in_w)
+                                && (cfg_out_h == 16'd1) && (cfg_out_w == 16'd1)
+                                && ((cfg_dma_in_size >> 2) > IFM_DEPTH);
+    wire        pool_stream      = (cfg_layer_mode[3:0] == 4'd3) && cfg_pool_cfg[20]
+                                && (cfg_tile_h == 16'd0)
+                                && ((cfg_dma_in_size >> 2) > IFM_DEPTH);
+    wire        pool_vec_aligned = cfg_int16
+                                 ? ((cfg_out_c >= 16'd32) && (cfg_out_c[4:0] == 5'd0))
+                                 : ((cfg_out_c >= 16'd64) && (cfg_out_c[5:0] == 6'd0));
+    wire        pool_vec_stream  = pool_stream && pool_vec_aligned
+                                 && (cfg_in_h <= 16'd16) && (cfg_in_w <= 16'd16);
+    wire        slice_stream     = dw_stream | pool_stream;
+    wire [15:0] dws_row_len      = pool_vec_stream ? 16'd16
+                                 : (cfg_int16 ? (`ARRAY_SIZE >> 1) : (`ARRAY_SIZE >> 2));
+    wire [15:0] dws_row_count    = in_hw_elems[15:0];
+    wire [31:0] dws_stride       = in_pixel_bytes;
+    wire [31:0] dws_act_words32  = pool_vec_stream ? (in_hw_elems << 4)
+                                 : (cfg_int16 ? (in_hw_elems << (ASZ_SH - 1))
+                                              : (in_hw_elems << (ASZ_SH - 2)));
+    wire [31:0] dws_wgt_words32  = sh_esz32(dw_k_elems << (ASZ_SH - 2), cfg_int16);
+    wire [15:0] dws_wgt_words    = dws_wgt_words32[15:0];
+
     wire [31:0] initial_wgt_words = dw_stream ? {16'd0, dws_wgt_words}
                                 : wgt_k_slice
                                   ? (sh_esz32(init_ks_elems << 6, cfg_int16) >> 2)
@@ -439,7 +475,7 @@ module npu_ctrl #(
                                       : wgt_group_stride)
                                    : wgt_words);
     // Dense row groups are 64/32/16/8/... channels depending on what fits
-    // WGT SRAM. The old fixed 16-channel block remains for non-row paths.
+    // WGT SRAM. Vectorized global-pool streaming reloads 64ch INT8 / 32ch INT16.
     wire        row_param_grp = cfg_wgt_layout && !dw_stream
                              && ((cfg_layer_mode[3:0] == 4'd0)
                                  || (cfg_layer_mode[3:0] == 4'd2)
@@ -447,6 +483,8 @@ module npu_ctrl #(
                                      && (dw_k_elems != 32'd0)));
     wire [15:0] param_grp_words = row_param_grp
                                 ? ({9'd0, row_ctrl_group} << 2)
+                                : pool_vec_stream
+                                ? (cfg_int16 ? 16'd128 : 16'd256)
                                 : (`ARRAY_SIZE * 4);
     wire [31:0] initial_param_words = param_needs_reload ? {16'd0, param_grp_words}
                                                          : {16'd0, param_words};
@@ -465,49 +503,6 @@ module npu_ctrl #(
     wire [31:0] output_sram_base = is_add_op ? 32'd0
                                  : slice_stream ? `DW_STREAM_OUT_BASE
                                  : {16'd0, cfg_out_base};
-
-    // ─── Fusion control bits ───
-    wire fuse_start = cfg_dma_ctrl[1];
-    wire fuse_mid   = cfg_dma_ctrl[2];
-    wire fuse_end   = cfg_dma_ctrl[3];
-    // SRAM reuse is only valid for a non-tiled full tensor. Tiled fusion
-    // needs a controller-owned tile-major START/MID/END pipeline.
-    wire skip_act_load = (fuse_mid | fuse_end) & (cfg_tile_h == 16'd0);
-    wire skip_store    = (fuse_start | fuse_mid) & (cfg_tile_h == 16'd0);
-
-    // ─── Op-type decode ───
-    wire is_add_op    = (cfg_layer_mode[3:0] == 4'd4);
-    wire is_concat_op = (cfg_layer_mode[3:0] == 4'd7);
-
-    // ─── DW global-pool streaming detect ───
-    // Non-tiled DW Conv with kernel == whole input and 1x1 output whose
-    // input tensor overflows act SRAM (e.g. 14x14x512→1x1x512:
-    // 25088 words > 12288; weights equally 25088 > 24576 wgt SRAM).
-    // Streamed in 16-channel groups: each group DMA-loads a [pos][ch_local]
-    // act slice (2D: row = ARRAY_SIZE ch at one spatial position, stride =
-    // in_c*esz) plus a contiguous 16-ch weight block. Group boundaries use
-    // the oc_group_done/wgt_reload_done handshake (S_DWS_RELOAD_* states).
-    localparam integer ASZ_SH = $clog2(`ARRAY_SIZE);
-    wire [31:0] in_hw_elems   = cfg_in_hw_elems;
-    wire        dw_stream     = (cfg_layer_mode[3:0] == 4'd1) && (cfg_tile_h == 16'd0)
-                             && ({8'd0, cfg_kernel_h} == cfg_in_h)
-                             && ({8'd0, cfg_kernel_w} == cfg_in_w)
-                             && (cfg_out_h == 16'd1) && (cfg_out_w == 16'd1)
-                             && ((cfg_dma_in_size >> 2) > IFM_DEPTH);
-    wire [15:0] dws_row_len   = cfg_int16 ? (`ARRAY_SIZE >> 1) : (`ARRAY_SIZE >> 2);
-    wire [15:0] dws_row_count = in_hw_elems[15:0];                    // spatial positions
-    wire [31:0] dws_stride    = in_pixel_bytes;                       // bytes between positions
-    wire [31:0] dws_act_words32 = cfg_int16 ? (in_hw_elems << (ASZ_SH - 1))
-                                            : (in_hw_elems << (ASZ_SH - 2));
-    wire [31:0] dws_wgt_words32 = sh_esz32(dw_k_elems << (ASZ_SH - 2), cfg_int16);
-    wire [15:0] dws_wgt_words   = dws_wgt_words32[15:0];
-    // Pool global-pool streaming: same act-SRAM overflow class on the Pool
-    // path (model_e int16 L29: 7x7x512 int16 = 12544w > 12288w). Pool has
-    // no weights — the per-group reload refetches only the act slice.
-    wire        pool_stream  = (cfg_layer_mode[3:0] == 4'd3) && cfg_pool_cfg[20]
-                            && (cfg_tile_h == 16'd0)
-                            && ((cfg_dma_in_size >> 2) > IFM_DEPTH);
-    wire        slice_stream = dw_stream | pool_stream;
     // Dense conv and FC run on the 64-lane row and need a K-major group.
     // Conv still requires one spatial tap to fit an
     // activation strip (in_c <= 1024). FC may be longer: the row slices it.
