@@ -284,6 +284,7 @@ module npu_top #(
     wire [15:0] compute_external_tile_in_w;
     wire        oc_group_done, wgt_reload_done;
     wire        group_major_en;
+    wire        ks_pp_en;
     wire [15:0] oc_group_idx;
     wire [15:0] wgt_k_start;
     wire [1:0]  dma_sram_sel;
@@ -732,6 +733,7 @@ module npu_top #(
         .wgt_k_start    (wgt_k_start),
         .wgt_reload_done(wgt_reload_done),
         .group_major_en (group_major_en),
+        .ks_pp_en       (ks_pp_en),
         .dma_sram_sel   (dma_sram_sel),
         .act_role_swap  (act_role_swap),
         // Layer configuration from CSR
@@ -1143,14 +1145,15 @@ module npu_top #(
     wire [PARAM_ADDR_W-1:0]   param_a_addr;
     wire [DMA_DATA_W-1:0]     param_a_wdata;
     wire [31:0]               param_a_rdata;
-    wire                      param_b_en;
-    wire [PARAM_ADDR_W-1:0]   param_b_addr;
-    wire [31:0]               param_b_rdata;
+    wire                        param_b_en;
+    wire [PARAM_ADDR_W-1:0]     param_b_addr;
+    wire [`SRAM_B_WIDTH-1:0]    param_b_rdata;
 
     npu_sram #(
         .DATA_W   (32),
         .DEPTH    (PARAM_DEPTH),
-        .PORT_A_W (DMA_DATA_W)
+        .PORT_A_W (DMA_DATA_W),
+        .PORT_B_W (`SRAM_B_WIDTH)
     ) u_sram_param (
         .clk    (clk),
         .a_en   (param_a_en),
@@ -1428,6 +1431,7 @@ module npu_top #(
         .cfg_wgt_per_oc     (reg_dma_wgt_per_oc),
         .cfg_wgt_layout     (reg_wgt_layout[0]),
         .cfg_group_major    (group_major_en),
+        .cfg_ks_pp_en       (ks_pp_en),
         .db_prefetch_done   (db_prefetch_done),
         .cfg_single_tile_en (compute_single_tile_en),
         .cfg_external_tile_y(compute_external_tile_y),

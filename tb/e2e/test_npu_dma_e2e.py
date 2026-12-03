@@ -2849,6 +2849,128 @@ async def test_conv_group_major_reuses_weights_across_tiles(dut):
         f"group-major tiled Conv: {len(mismatches)}/{len(data['output_words'])} mismatches"
 
 
+def _gen_distinct_param_conv1x1(in_h, in_w, in_c, out_c, seed):
+    """Conv1x1/FC INT8 generator with distinct per-channel bias/M/zp across OC groups."""
+    from gen_dma_e2e_golden import (
+        ref_conv2d, ref_postproc, pack_conv_weights_i8,
+        pack_i8_to_words, pack_params_for_sram,
+    )
+    meta, _ = gen_conv1x1_partial_oc_test(
+        in_h=in_h, in_w=in_w, in_c=in_c, out_c=out_c,
+        int16_mode=False, seed=seed)
+    rng = np.random.RandomState(seed)
+    inp = rng.randint(-6, 7, (in_h, in_w, in_c)).astype(np.int8)
+    wgt = rng.randint(-3, 4, (out_c, 1, 1, in_c)).astype(np.int8)
+    M_arr = (12000 + (np.arange(out_c, dtype=np.uint16) * 37) % 8192).astype(np.uint16)
+    S_arr = np.full(out_c, 14, dtype=np.uint8)
+    bias_arr = ((np.arange(out_c, dtype=np.int64) * 19 - 5000)).astype(np.int64)
+    zp_arr = (((np.arange(out_c, dtype=np.int16) * 7) % 23) - 11).astype(np.int16)
+    acc = ref_conv2d(inp, wgt, meta)
+    out = ref_postproc(acc, M_arr, S_arr, bias_arr, zp_arr,
+                       relu6=False, clamp_min=-128, clamp_max=127)
+    wgt_words = pack_conv_weights_i8(wgt, out_c, in_c)
+    in_words = pack_i8_to_words(inp)
+    out_words = pack_i8_to_words(out)
+    param_words = pack_params_for_sram(M_arr, S_arr, bias_arr, zp_arr, out_c)
+    meta.update({
+        'n_input_words': len(in_words),
+        'n_wgt_words': len(wgt_words),
+        'n_param_words': len(param_words),
+        'n_output_words': len(out_words),
+        'dma_in_size': len(in_words) * 4,
+        'dma_wgt_size': len(wgt_words) * 4,
+        'dma_out_size': len(out_words) * 4,
+        'dma_param_count': len(param_words),
+    })
+    return meta, {
+        'wgt_words': wgt_words,
+        'input_words': in_words,
+        'param_words': param_words,
+        'output_words': out_words,
+    }
+
+
+@cocotb.test()
+async def test_conv_tile_major_param_wgt_pingpong(dut):
+    """Tile-major 2x2 tiled Conv (out_c=836 > 768): exercises param_pp_en + wgt_pp_en
+       and cross-tile group-0 wrap-around prefetch with distinct per-OC params."""
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset(dut)
+
+    wb = WbSlave(dut, dut.clk)
+    mem = WbMasterMem(dut, dut.clk)
+    cocotb.start_soon(mem.run())
+
+    meta, data = _gen_distinct_param_conv1x1(
+        in_h=4, in_w=4, in_c=64, out_c=836, seed=325)
+    meta.update({
+        'wgt_layout': 1,
+        'wgt_per_oc_words': 1024,   # 64 * 64 INT8 / 4 <= 10240 half-buffer
+        'tile_h': 2, 'tile_w': 2,
+        'tile_num_h': 2, 'tile_num_w': 2,
+        'tile_in_size': 2 * 2 * 64,
+        'tile_out_size': 2 * 2 * 836,
+        'sched_ctrl': 0x11,         # PTS + DB_EN
+        'store_mode': 0x1,          # Tile-major PTS (tests wrap_next_tile_grp0)
+        'row_cfg': (2 << 16) | (2 * 836 // 4),
+        'ddr_in_addr': POOL_IN_ADDR,
+        'ddr_out_addr': POOL_OUT_ADDR,
+        'ddr_wgt_addr': POOL_WGT_ADDR,
+        'ddr_param_addr': POOL_PARAM_ADDR,
+    })
+
+    mem.populate(POOL_WGT_ADDR, data['wgt_words'])
+    mem.populate(POOL_IN_ADDR, data['input_words'])
+    mem.populate(POOL_PARAM_ADDR, data['param_words'])
+
+    await program_layer(wb, meta)
+    await wb.write(0x110, 4 * 64)
+    done = await run_layer_and_wait(wb, dut, timeout=400000)
+    assert done, "tile-major param+wgt pingpong Conv did not complete"
+
+    mismatches = []
+    for i, exp in enumerate(data['output_words']):
+        got = mem.mem.get(POOL_OUT_ADDR + i * 4)
+        if got != int(exp):
+            mismatches.append((i, int(exp), got))
+    assert not mismatches, \
+        f"tile-major param+wgt pingpong: {len(mismatches)}/{len(data['output_words'])} mismatches"
+
+
+@cocotb.test()
+async def test_fc_kslice_param_pingpong(dut):
+    """FC 1x1 (in_c=704, out_c=804 > 768) with wgt_k_slice (0x80000000):
+       exercises ks_pp_en half-buffer K-slice ping-pong (640+64) + param_pp_en."""
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset(dut)
+
+    wb = WbSlave(dut, dut.clk)
+    mem = WbMasterMem(dut, dut.clk)
+    cocotb.start_soon(mem.run())
+
+    meta, data = _gen_distinct_param_conv1x1(
+        in_h=1, in_w=1, in_c=704, out_c=804, seed=326)
+    meta['op_type'] = 2
+    meta['wgt_layout'] = 1
+    meta['wgt_per_oc_words'] = 0x80000000 | (64 * 704 // 4)
+
+    mem.populate(POOL_WGT_ADDR, data['wgt_words'])
+    mem.populate(POOL_IN_ADDR, data['input_words'])
+    mem.populate(POOL_PARAM_ADDR, data['param_words'])
+
+    await program_conv1x1_layer(wb, meta)
+    done = await run_layer_and_wait(wb, dut, timeout=500000)
+    assert done, "FC K-slice + param pingpong did not complete"
+
+    mismatches = []
+    for i, exp in enumerate(data['output_words']):
+        got = mem.mem.get(POOL_OUT_ADDR + i * 4)
+        if got != int(exp):
+            mismatches.append((i, int(exp), got))
+    assert not mismatches, \
+        f"FC K-slice + param pingpong: {len(mismatches)}/{len(data['output_words'])} mismatches"
+
+
 @cocotb.test()
 async def test_concat_3branch(dut):
     """Concat 3 branches (4ch + 4ch + 4ch), INT8, with relu."""

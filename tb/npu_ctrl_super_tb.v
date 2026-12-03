@@ -75,7 +75,7 @@ module npu_ctrl_super_tb;
         .compute_external_origin_h(ext_oh), .compute_external_origin_w(ext_ow),
         .compute_external_tile_in_w(ext_in_w), .compute_halo_expand_en(halo_en),
         .oc_group_done(1'b0), .oc_group_idx(16'd0), .wgt_k_start(16'd0),
-        .wgt_reload_done(), .group_major_en(), .act_role_swap(),
+        .wgt_reload_done(), .group_major_en(), .ks_pp_en(), .act_role_swap(),
         .cfg_dma_in_addr(32'h1000_0000), .cfg_dma_out_addr(32'h2000_0000),
         .cfg_dma_wgt_addr(32'h3000_0000 + {super_slot, 20'd0}),
         .cfg_dma_param_addr(32'h4000_0000 + {super_slot, 20'd0}),

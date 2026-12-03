@@ -72,7 +72,7 @@ module npu_compute_tb #(
 
     wire                    param_rd_en;
     wire [PARAM_ADDR_W-1:0] param_rd_addr;
-    wire [31:0]             param_rd_data;
+    wire [`SRAM_B_WIDTH-1:0] param_rd_data;
 
     // ─── PPU wires ───
     wire signed [ACC_W-1:0]            ppu_acc_in;
@@ -135,7 +135,7 @@ module npu_compute_tb #(
 
     assign act_rd_data = act_rd_ofm ? ofm_rd_data : ifm_rd_data;
 
-    npu_sram #(.DATA_W(32), .DEPTH(PARAM_DEPTH)) u_sram_param (
+    npu_sram #(.DATA_W(32), .DEPTH(PARAM_DEPTH), .PORT_B_W(`SRAM_B_WIDTH)) u_sram_param (
         .clk(clk),
         .a_en(1'b0), .a_we(1'b0), .a_addr({PARAM_ADDR_W{1'b0}}),
         .a_wdata(32'd0), .a_rdata(),
@@ -184,6 +184,7 @@ module npu_compute_tb #(
         .wgt_reload_done(1'b1), .cfg_wgt_per_oc(32'd0),
         .cfg_wgt_layout(cfg_wgt_layout),
         .cfg_group_major(1'b0),
+        .cfg_ks_pp_en(1'b0),
         .db_prefetch_done(db_prefetch_done),
         .cfg_single_tile_en(1'b0),
         .cfg_external_tile_y(16'd0), .cfg_external_tile_x(16'd0),

@@ -46,6 +46,7 @@ async def reset_dut(dut):
     dut.cfg_wgt_depth.value = 0
     dut.cfg_param_base.value = 0
     dut.cfg_group_major.value = 0
+    dut.cfg_ks_pp_en.value = 0
     dut.cfg_dilation_h.value = 1
     dut.cfg_dilation_w.value = 1
     dut.cfg_single_tile_en.value = 0

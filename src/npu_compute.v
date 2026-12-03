@@ -49,6 +49,7 @@ module npu_compute #(
     input  wire [31:0]                  cfg_wgt_per_oc,  // Per-oc weight words (0=all weights fit, skip reload)
     input  wire                         cfg_wgt_layout,  // 0=legacy OC-major, 1=K-major (64-lane row)
     input  wire                         cfg_group_major, // Reuse one resident OC group across all spatial tiles
+    input  wire                         cfg_ks_pp_en,    // Half-buffer K-slice ping-pong active
     input  wire                         db_prefetch_done,  // DB_EN: prefetch complete, safe to start next tile
     // Controller-owned tile mode.  Coordinates are tile indices; actual
     // dimensions are already clipped at the output boundary.  One START
@@ -138,10 +139,10 @@ module npu_compute #(
     output reg  [63:0]                  act_wr_mask,
     output reg  [`SRAM_B_WIDTH-1:0]     act_wr_wide,
 
-    // ─── Parameter SRAM Port B (read-only) ───
+    // ─── Parameter SRAM Port B (read-only, 512-bit = 4 channels / cycle) ───
     output reg                          param_rd_en,
     output reg  [PARAM_ADDR_W-1:0]     param_rd_addr,
-    input  wire [31:0]                  param_rd_data,
+    input  wire [`SRAM_B_WIDTH-1:0]     param_rd_data,
 
     // 64-lane row issue, for the performance counter. mac_lanes is the
     // number of products started on a cycle where mac_fire is high.
@@ -318,8 +319,13 @@ module npu_compute #(
     (* mem2reg *) reg [15:0]      pc_zp    [0:63];
     (* mem2reg *) reg [15:0]      pc_blo   [0:63];
     (* mem2reg *) reg [ACC_W-17:0] pc_bhi  [0:63];
-    reg [8:0]    cache_issue, cache_cap;
-    reg          param_pend;           // next-OC param fill waits until PPU feed done
+    reg [8:0]              cache_issue, cache_cap;
+    reg                    param_pend;           // next-OC param fill waits until PPU feed done
+    reg [1:0]              pc_rd_pipe;           // 2-stage 512b Param SRAM read pipeline
+    reg [3:0]              pc_rd_idx [0:1];      // 4-channel group index in flight (0..15)
+    reg                    cached_param_vld;
+    reg [PARAM_ADDR_W-1:0] cached_param_base;
+    reg [6:0]              cached_param_nch;
 
     // ─── PPU state ───
     reg [15:0]                  ppu_wait_cnt;   // PPU flush wait counter
@@ -579,9 +585,11 @@ module npu_compute #(
                               ? ROW_N[6:0] : row_dense_grp;
     wire [2:0]  row_group_sh = (cfg_op_type == 8'd1 || row_kslice)
                               ? 3'd6 : row_dense_sh;
-    wire [15:0] row_ks_cap = cfg_int16
-                           ? eff_wgt_depth[20:5]
-                           : eff_wgt_depth[19:4];
+    wire [15:0] row_ks_cap_full = cfg_int16
+                                ? eff_wgt_depth[20:5]
+                                : eff_wgt_depth[19:4];
+    wire [15:0] row_ks_cap = cfg_ks_pp_en ? {1'b0, row_ks_cap_full[15:1]}
+                                          : row_ks_cap_full;
     assign wgt_k_start = row_ks0;
     // FC is the same dot product as 1x1 conv. Its input vector may be longer
     // than one abuf bank; the row then slices that vector and accumulates.
@@ -593,11 +601,11 @@ module npu_compute #(
                        && (cfg_op_type == 8'd1 || cfg_op_type == 8'd2
                            || {16'd0, cfg_in_c} <= (ABUF_WORDS / 2));
     wire [6:0]  param_nch = row_nch;
-    wire [8:0]  param_tgt = {param_nch, 2'b00}; // nch * 4 words
+    wire [8:0]  param_tgt = ({2'd0, param_nch} + 9'd3) >> 2; // ceil(nch / 4) 512b beats
     wire        param_feed_busy = bg_push_on || row_ppu || row_drain;
-    wire        param_ready = !param_pend
+    wire        param_ready = !param_pend && !pc_rd_pipe[0] && !pc_rd_pipe[1]
                             && (cache_issue >= param_tgt)
-                            && (cache_cap + 1 >= param_tgt);
+                            && (cache_cap >= param_tgt);
     wire        row_bg_busy_w = bg_push_on || row_ppu || row_drain || !param_ready;
     wire        param_bg_ok = use_row
                             && !param_feed_busy && !param_pend
@@ -811,38 +819,37 @@ module npu_compute #(
         end
     endgenerate
 
-    wire [8:0]  pv_tgt_w     = cfg_int16 ? 9'd128
-                             : (pool_vec_multi ? {cfg_out_c[6:0], 2'b00} : 9'd256);
-    wire [8:0]  rv_tgt_w     = {rsz_vec_nch, 2'b00};
-    wire        pc_wr_bg_w   = rst_n && !(param_pend && !param_feed_busy)
-                             && param_bg_ok && (cache_issue >= 9'd2)
-                             && (cache_cap < param_tgt);
-    wire        pc_wr_dw_w   = rst_n && (state == S_DW_PARAM)
-                             && param_read_issued && act_read_issued;
-    wire        pc_wr_pv_w   = rst_n && (state == S_POOL_VEC_PARAM)
-                             && (cache_issue >= 9'd2) && (cache_cap < pv_tgt_w);
-    wire        pc_wr_rv_w   = rst_n && (state == S_RSZ_VEC_PARAM)
-                             && (cache_issue >= 9'd2) && (cache_cap < rv_tgt_w);
-    wire        pc_we_w      = pc_wr_bg_w || pc_wr_dw_w || pc_wr_pv_w || pc_wr_rv_w;
-    wire [7:0]  pc_widx_w    = pc_wr_dw_w ? cache_issue[7:0] : cache_cap[7:0];
+    wire [6:0]  pv_nch_w        = cfg_int16 ? 7'd32
+                                : (pool_vec_multi ? cfg_out_c[6:0] : 7'd64);
+    wire [8:0]  pv_tgt_w        = ({2'd0, pv_nch_w} + 9'd3) >> 2;
+    wire [8:0]  rv_tgt_w        = ({2'd0, rsz_vec_nch} + 9'd3) >> 2;
+    wire [8:0]  dw_param_tgt_w  = ({4'd0, dw_nch} + 9'd3) >> 2;
+    wire [PARAM_ADDR_W-1:0] pv_param_base_w = cfg_param_base
+        + ((pool_vec_stream && (({17'd0, cfg_out_c} * 16'd4) > `PARAM_DEPTH_W))
+           ? {PARAM_ADDR_W{1'b0}}
+           : {pool_vec_ch_base[PARAM_ADDR_W-3:0], 2'b00});
+    wire [PARAM_ADDR_W-1:0] oc_next_param_base_w =
+        (cfg_wgt_per_oc != 0 && (({17'd0, cfg_out_c} << 2) > `PARAM_DEPTH_W))
+            ? cfg_param_base
+            : (!use_row)
+              ? (cfg_param_base + ((oc_group[PARAM_ADDR_W-1:0] << COL_W) << 2))
+              : (({17'd0, cfg_out_c} << 2) > `PARAM_DEPTH_W)
+                ? cfg_param_base
+                : (cfg_param_base + ((oc_group[PARAM_ADDR_W-1:0] << 2) << row_group_sh));
+    wire        pc_we_w         = rst_n && pc_rd_pipe[1];
+    wire [3:0]  pc_wgrp_w       = pc_rd_idx[1];
 
-    // Single-write-port per-channel parameter register file (1 sequential block, gated by pc_we_w)
+    // 4-channel/cycle (512-bit) per-channel parameter register file (16 x 4-ch groups)
+    integer pci;
     always @(posedge clk) begin
         if (pc_we_w) begin
-            case (pc_widx_w[1:0])
-                2'd0: begin
-                    pc_mult[pc_widx_w[7:2]]  <= param_rd_data[14:0];
-                    pc_shift[pc_widx_w[7:2]] <= param_rd_data[21:16];
-                end
-                2'd1: begin
-                    pc_zp[pc_widx_w[7:2]]  <= param_rd_data[15:0];
-                    pc_blo[pc_widx_w[7:2]] <= param_rd_data[31:16];
-                end
-                2'd2: begin
-                    pc_bhi[pc_widx_w[7:2]] <= param_rd_data[ACC_W-17:0];
-                end
-                default: ;
-            endcase
+            for (pci = 0; pci < 4; pci = pci + 1) begin
+                pc_mult [{pc_wgrp_w, pci[1:0]}] <= param_rd_data[128*pci +  0 +: 15];
+                pc_shift[{pc_wgrp_w, pci[1:0]}] <= param_rd_data[128*pci + 16 +: 6];
+                pc_zp   [{pc_wgrp_w, pci[1:0]}] <= param_rd_data[128*pci + 32 +: 16];
+                pc_blo  [{pc_wgrp_w, pci[1:0]}] <= param_rd_data[128*pci + 48 +: 16];
+                pc_bhi  [{pc_wgrp_w, pci[1:0]}] <= param_rd_data[128*pci + 64 +: (ACC_W-16)];
+            end
         end
     end
 
@@ -1524,6 +1531,12 @@ module npu_compute #(
             row_ksend <= 16'd0;
             row_ks_reload <= 1'b0;
             param_pend <= 1'b0;
+            pc_rd_pipe <= 2'b00;
+            pc_rd_idx[0] <= 4'd0;
+            pc_rd_idx[1] <= 4'd0;
+            cached_param_vld <= 1'b0;
+            cached_param_base <= {PARAM_ADDR_W{1'b0}};
+            cached_param_nch <= 7'd0;
             sp_oh <= 0; sp_ow <= 0; tile_oh_origin <= 0; tile_ow_origin <= 0;
             // Pooling resets
             pool_acc <= 0; pool_count <= 0;
@@ -1587,21 +1600,30 @@ module npu_compute #(
             ppu_in_valid <= 1'b0;
             ppu_valid_w  <= {PPU_N{1'b0}};
 
-            // Param cache fill: Param SRAM is free during WGT/ACT. Do not
-            // overwrite the cache while a background PPU is still feeding.
+            // Param cache fill: 512-bit Port B loads 4 channels (16 words) per cycle.
+            // Do not overwrite pc_* while a background PPU is still feeding.
+            pc_rd_pipe   <= {pc_rd_pipe[0], 1'b0};
+            pc_rd_idx[1] <= pc_rd_idx[0];
             if (param_pend && !param_feed_busy) begin
-                cache_issue <= 7'd0;
-                cache_cap   <= 7'd0;
+                cache_issue <= 9'd0;
+                cache_cap   <= 9'd0;
+                pc_rd_pipe  <= 2'b00;
                 param_pend  <= 1'b0;
-            end else if (param_bg_ok && (cache_issue < param_tgt
-                    || (cache_issue >= 7'd2 && cache_cap < param_tgt))) begin
+            end else if (param_bg_ok && (cache_issue < param_tgt || pc_rd_pipe != 2'b00)) begin
                 if (cache_issue < param_tgt) begin
                     param_rd_en   <= 1'b1;
-                    param_rd_addr <= param_base + {10'd0, cache_issue};
-                    cache_issue   <= cache_issue + 1;
+                    param_rd_addr <= param_base + {{(PARAM_ADDR_W-8){1'b0}}, cache_issue[3:0], 4'b0000};
+                    pc_rd_pipe[0] <= 1'b1;
+                    pc_rd_idx[0]  <= cache_issue[3:0];
+                    cache_issue   <= cache_issue + 9'd1;
                 end
-                if (cache_issue >= 2 && cache_cap < param_tgt) begin
-                    cache_cap <= cache_cap + 1;
+                if (pc_rd_pipe[1] && cache_cap < param_tgt) begin
+                    cache_cap <= cache_cap + 9'd1;
+                    if (cache_cap + 9'd1 >= param_tgt && param_tgt != 9'd0) begin
+                        cached_param_vld  <= 1'b1;
+                        cached_param_base <= param_base;
+                        cached_param_nch  <= param_nch;
+                    end
                 end
             end
 
@@ -1889,6 +1911,8 @@ module npu_compute #(
             // ══════════════════════════════════════════════════════════════
             S_IDLE: begin
                 if (start) begin
+                    cached_param_vld <= 1'b0;
+                    pc_rd_pipe       <= 2'b00;
                     if (use_row)
                         oc_groups_total <= (cfg_out_c + {9'd0, row_group_ch} - 16'd1)
                                          >> row_group_sh;
@@ -2061,15 +2085,7 @@ module npu_compute #(
                         wgt_base <= cfg_wgt_base + ((oc_kd_prod << row_group_sh) >> 2);
                 end
                 // Param base: 4 words per channel, ARRAY_SIZE channels per group.
-                if (cfg_wgt_per_oc != 0 && (({17'd0, cfg_out_c} << 2) > `PARAM_DEPTH_W)) begin
-                    param_base <= cfg_param_base;
-                end else if (!use_row) begin
-                    param_base <= cfg_param_base + ((oc_group << COL_W) << 2);
-                end else if (({17'd0, cfg_out_c} << 2) > `PARAM_DEPTH_W) begin
-                    param_base <= cfg_param_base;
-                end else begin
-                    param_base <= cfg_param_base + ((oc_group << 2) << row_group_sh);
-                end
+                param_base <= oc_next_param_base_w;
 
                 // Reset spatial coords for first pixel
                 sp_oh <= 0;
@@ -2077,17 +2093,11 @@ module npu_compute #(
 
                 px_remaining <= cur_tile_vol_w[15:0];
 
-                if (param_feed_busy) begin
-                    param_pend <= 1'b1;
-                end else begin
-                    cache_issue <= 0;
-                    cache_cap   <= 0;
-                    param_pend  <= 1'b0;
-                end
                 if (use_row) begin
                     begin : row_init
                         reg [15:0] rem_oc, klen, ntap, tpc, kslen;
                         reg [6:0]  nch;
+                        reg [8:0]  ptgt_init;
                         reg [2:0]  psh;
                         reg [3:0]  bsh;
                         reg [12:0] bsz;
@@ -2096,7 +2106,25 @@ module npu_compute #(
                         rem_oc = cfg_out_c - (oc_group << row_group_sh);
                         nch = (rem_oc >= {9'd0, row_group_ch})
                             ? row_group_ch : rem_oc[6:0];
+                        ptgt_init = ({2'd0, nch} + 9'd3) >> 2;
                         row_nch <= nch;
+                        pc_rd_pipe <= 2'b00;
+                        if (cached_param_vld
+                                && (cached_param_base == oc_next_param_base_w)
+                                && (cached_param_nch >= nch)) begin
+                            cache_issue <= ptgt_init;
+                            cache_cap   <= ptgt_init;
+                            param_pend  <= 1'b0;
+                        end else begin
+                            cached_param_vld <= 1'b0;
+                            if (param_feed_busy) begin
+                                param_pend <= 1'b1;
+                            end else begin
+                                cache_issue <= 9'd0;
+                                cache_cap   <= 9'd0;
+                                param_pend  <= 1'b0;
+                            end
+                        end
                         row_dw  <= (cfg_op_type == 8'd1);
                         ntap = ntap_cfg;
                         klen = (cfg_op_type == 8'd1) ? ntap : k_depth;
@@ -2698,10 +2726,12 @@ module npu_compute #(
                 // Wait for controller to DMA next oc_group's weights
                 // (DW stream mode: act slice + weight block for next 16-ch group)
                 // (Pool stream mode: act slice only)
+                cached_param_vld <= 1'b0;
                 if (wgt_reload_done) begin
                     oc_group_done <= 1'b0;
                     if (row_ks_reload) begin
                         row_ks_reload <= 1'b0;
+                        wgt_base <= cfg_wgt_base;
                         row_ki <= row_ks0;
                         row_kc0 <= row_ks0;
                         wst_iss_byte <= 32'd0;
@@ -2723,6 +2753,7 @@ module npu_compute #(
                         dw_init_phase <= 2'd0;
                         state <= S_DW_WGT_LOAD;
                     end else if (pool_vec_stream) begin
+                        pc_rd_pipe  <= 2'b00;
                         cache_issue <= 9'd0;
                         cache_cap   <= 9'd0;
                         state       <= S_POOL_VEC_PARAM;
@@ -2896,28 +2927,31 @@ module npu_compute #(
                 param_word_idx <= 0;
                 param_read_issued <= 1'b0;
                 cache_issue <= 9'd0;
+                cache_cap <= 9'd0;
+                pc_rd_pipe <= 2'b00;
+                cached_param_vld <= 1'b0;
                 state <= S_DW_PARAM;
             end
 
             S_DW_PARAM: begin
-                // dw_nch channels × 4 words, from this group's first channel.
-                if (!param_read_issued) begin
+                // 512-bit Port B loads 4 channels (16 words) per cycle.
+                if (cache_issue < dw_param_tgt_w) begin
                     param_rd_en   <= 1'b1;
                     param_rd_addr <= cfg_param_base
                                    + ((({17'd0, cfg_out_c} * 16'd4) > `PARAM_DEPTH_W)
-                                      ? 16'd0 : (dw_ch_base << 2))
-                                   + cache_issue[8:0];
-                    param_read_issued <= 1'b1;
-                    act_read_issued <= 1'b0;
-                end else if (!act_read_issued) begin
-                    act_read_issued <= 1'b1;
-                end else begin
-                    if (cache_issue + 9'd1 >= {2'd0, dw_nch, 2'b00}) begin
+                                      ? {PARAM_ADDR_W{1'b0}}
+                                      : {dw_ch_base[PARAM_ADDR_W-3:0], 2'b00})
+                                   + {{(PARAM_ADDR_W-8){1'b0}}, cache_issue[3:0], 4'b0000};
+                    pc_rd_pipe[0] <= 1'b1;
+                    pc_rd_idx[0]  <= cache_issue[3:0];
+                    cache_issue   <= cache_issue + 9'd1;
+                end
+                if (pc_rd_pipe[1] && cache_cap < dw_param_tgt_w) begin
+                    cache_cap <= cache_cap + 9'd1;
+                    if (cache_cap + 9'd1 >= dw_param_tgt_w) begin
                         cache_issue <= 9'd0;
-                        state <= S_DW_COMPUTE;
-                    end else begin
-                        cache_issue <= cache_issue + 9'd1;
-                        param_read_issued <= 1'b0;
+                        cache_cap   <= 9'd0;
+                        state       <= S_DW_COMPUTE;
                     end
                 end
             end
@@ -3149,28 +3183,51 @@ module npu_compute #(
                     pool_vec_batch_n <=
                         (out_tile_w < {13'd0, pool_vec_pix_cap})
                             ? out_tile_w[2:0] : pool_vec_pix_cap;
-                    cache_issue <= 0;
-                    cache_cap <= 0;
-                    state <= S_POOL_VEC_PARAM;
+                    pc_rd_pipe <= 2'b00;
+                    if (!pool_vec_stream && cached_param_vld
+                            && (cached_param_base == cfg_param_base)
+                            && (cached_param_nch >= pv_nch_w)) begin
+                        pool_oh       <= 0;
+                        pool_ow       <= 0;
+                        pool_fh       <= 0;
+                        pool_fw       <= 0;
+                        pool_rd_phase <= 0;
+                        pool_count    <= 0;
+                        vec_cap_sub   <= 3'd0;
+                        pv_b_cd       <= 2'd0;
+                        pv_chgrp_done <= 1'b0;
+                        pv_q_wptr     <= 2'd0;
+                        pv_q_rptr     <= 2'd0;
+                        for (i = 0; i < `MAC_LANES; i = i + 1)
+                            racc[i] <= pv_init_acc_w;
+                        state <= S_POOL_VEC_READ;
+                    end else begin
+                        cached_param_vld <= 1'b0;
+                        cache_issue      <= 9'd0;
+                        cache_cap        <= 9'd0;
+                        state            <= S_POOL_VEC_PARAM;
+                    end
                 end else begin
                     state <= S_POOL_CH_SETUP;
                 end
             end
 
-            // Fill one channel group's PPU parameters into the shared cache.
-            // The read/capture overlap matches the row-engine SRAM pipeline.
+            // Fill one channel group's PPU parameters into the shared cache (4 ch/cyc).
             S_POOL_VEC_PARAM: begin : pool_vec_param_blk
                 if (cache_issue < pv_tgt_w) begin
                     param_rd_en   <= 1'b1;
-                    param_rd_addr <= cfg_param_base
-                                     + ((pool_vec_stream && (({17'd0, cfg_out_c} * 16'd4) > `PARAM_DEPTH_W))
-                                        ? 18'd0 : {pool_vec_ch_base, 2'b00})
-                                     + cache_issue;
-                    cache_issue <= cache_issue + 1;
+                    param_rd_addr <= pv_param_base_w
+                                   + {{(PARAM_ADDR_W-8){1'b0}}, cache_issue[3:0], 4'b0000};
+                    pc_rd_pipe[0] <= 1'b1;
+                    pc_rd_idx[0]  <= cache_issue[3:0];
+                    cache_issue   <= cache_issue + 9'd1;
                 end
-                if (cache_issue >= 9'd2 && cache_cap < pv_tgt_w) begin
-                    cache_cap <= cache_cap + 1;
-                    if (cache_cap + 1 >= pv_tgt_w) begin
+                if (pc_rd_pipe[1] && cache_cap < pv_tgt_w) begin
+                    cache_cap <= cache_cap + 9'd1;
+                    if (cache_cap + 9'd1 >= pv_tgt_w) begin
+                        cached_param_vld  <= !pool_vec_stream;
+                        cached_param_base <= pv_param_base_w;
+                        cached_param_nch  <= pv_nch_w;
                         pool_oh <= 0;
                         pool_ow <= 0;
                         pool_fh <= 0;
@@ -3334,6 +3391,8 @@ module npu_compute #(
                         state            <= S_WAIT_WGT_RELOAD;
                     end else begin
                         pool_vec_ch_base <= pool_vec_ch_base + (cfg_int16 ? 16'd32 : 16'd64);
+                        cached_param_vld <= 1'b0;
+                        pc_rd_pipe       <= 2'b00;
                         cache_issue      <= 9'd0;
                         cache_cap        <= 9'd0;
                         state            <= S_POOL_VEC_PARAM;
@@ -3355,7 +3414,7 @@ module npu_compute #(
                 end else if (!act_read_issued) begin
                     act_read_issued <= 1'b1;
                 end else begin
-                    param_buf[param_word_idx] <= param_rd_data;
+                    param_buf[param_word_idx] <= param_rd_data[31:0];
                     if (param_word_idx == 3'd3) begin
                         ppu_mult_m     <= param_buf[0][14:0];
                         ppu_shift_s    <= param_buf[0][21:16];
@@ -4188,11 +4247,13 @@ module npu_compute #(
                 rsz_pf_phase <= 3'd0;
                 rsz_pf_ready <= 1'b0;
                 if (rsz_vec_ok && out_tile_h != 16'd0 && out_tile_w != 16'd0) begin
-                    rsz_vec_nch <= (cfg_out_c > (cfg_int16 ? 16'd32 : 16'd64))
-                                 ? (cfg_int16 ? 7'd32 : 7'd64) : cfg_out_c[6:0];
-                    cache_issue <= 0;
-                    cache_cap   <= 0;
-                    state       <= S_RSZ_VEC_PARAM;
+                    rsz_vec_nch      <= (cfg_out_c > (cfg_int16 ? 16'd32 : 16'd64))
+                                      ? (cfg_int16 ? 7'd32 : 7'd64) : cfg_out_c[6:0];
+                    cached_param_vld <= 1'b0;
+                    pc_rd_pipe       <= 2'b00;
+                    cache_issue      <= 9'd0;
+                    cache_cap        <= 9'd0;
+                    state            <= S_RSZ_VEC_PARAM;
                 end else begin
                     state <= S_RESIZE_CH_SETUP;
                 end
@@ -4202,12 +4263,16 @@ module npu_compute #(
             S_RSZ_VEC_PARAM: begin
                 if (cache_issue < rv_tgt_w) begin
                     param_rd_en   <= 1'b1;
-                    param_rd_addr <= cfg_param_base + ({rsz_ch, 2'b00}) + cache_issue;
-                    cache_issue   <= cache_issue + 1;
+                    param_rd_addr <= cfg_param_base
+                                   + {rsz_ch[PARAM_ADDR_W-3:0], 2'b00}
+                                   + {{(PARAM_ADDR_W-8){1'b0}}, cache_issue[3:0], 4'b0000};
+                    pc_rd_pipe[0] <= 1'b1;
+                    pc_rd_idx[0]  <= cache_issue[3:0];
+                    cache_issue   <= cache_issue + 9'd1;
                 end
-                if (cache_issue >= 9'd2 && cache_cap < rv_tgt_w) begin
-                    cache_cap <= cache_cap + 1;
-                    if (cache_cap + 1 >= rv_tgt_w) begin
+                if (pc_rd_pipe[1] && cache_cap < rv_tgt_w) begin
+                    cache_cap <= cache_cap + 9'd1;
+                    if (cache_cap + 9'd1 >= rv_tgt_w) begin
                         rsz_oh        <= 16'd0;
                         rsz_ow        <= 16'd0;
                         rsz_cur_q40_h <= rsz_tile_q40_h;
@@ -4356,12 +4421,14 @@ module npu_compute #(
                     if (nx_ch_rv >= cfg_out_c) begin
                         state <= S_TILE_NEXT;
                     end else begin
-                        rem_ch_rv   = cfg_out_c - nx_ch_rv;
-                        rsz_ch      <= nx_ch_rv;
-                        rsz_vec_nch <= (rem_ch_rv > {9'd0, vmax_rv}) ? vmax_rv : rem_ch_rv[6:0];
-                        cache_issue <= 0;
-                        cache_cap   <= 0;
-                        state       <= S_RSZ_VEC_PARAM;
+                        rem_ch_rv        = cfg_out_c - nx_ch_rv;
+                        rsz_ch           <= nx_ch_rv;
+                        rsz_vec_nch      <= (rem_ch_rv > {9'd0, vmax_rv}) ? vmax_rv : rem_ch_rv[6:0];
+                        cached_param_vld <= 1'b0;
+                        pc_rd_pipe       <= 2'b00;
+                        cache_issue      <= 9'd0;
+                        cache_cap        <= 9'd0;
+                        state            <= S_RSZ_VEC_PARAM;
                     end
                 end
             end
@@ -4376,7 +4443,7 @@ module npu_compute #(
                 end else if (!act_read_issued) begin
                     act_read_issued <= 1'b1;
                 end else begin
-                    param_buf[param_word_idx] <= param_rd_data;
+                    param_buf[param_word_idx] <= param_rd_data[31:0];
                     if (param_word_idx == 3'd3) begin
                         ppu_mult_m     <= param_buf[0][14:0];
                         ppu_shift_s    <= param_buf[0][21:16];

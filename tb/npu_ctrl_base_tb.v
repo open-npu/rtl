@@ -28,7 +28,7 @@ module npu_ctrl_base_tb;
         .st_dma_en(1'b0), .st_dma_busy(1'b0), .st_dma_done(1'b0),
         .compute_start(), .compute_done(1'b0), .oc_group_done(1'b0),
         .oc_group_idx(16'd0), .wgt_k_start(16'd0), .wgt_reload_done(),
-        .group_major_en(), .dma_sram_sel(dma_sram_sel), .act_role_swap(),
+        .group_major_en(), .ks_pp_en(), .dma_sram_sel(dma_sram_sel), .act_role_swap(),
         .cfg_dma_in_addr(32'd0), .cfg_dma_out_addr(32'd0),
         .cfg_dma_wgt_addr(32'h1000), .cfg_dma_param_addr(32'h2000),
         .cfg_dma_in_size(32'd0), .cfg_dma_wgt_size(32'd4),
