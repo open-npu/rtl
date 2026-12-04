@@ -1456,14 +1456,14 @@ def gen_deconv_test(in_h=4, in_w=4, in_c=4, out_c=4,
     out = ref_postproc(acc, M_arr, S_arr, bias_arr, zp_arr,
                        relu6=False, clamp_min=clamp_min, clamp_max=clamp_max)
 
-    # Deconv remains OC-major but is rejected by the row-only RTL.
+    # Deconv runs on the 64-lane K-major row engine (wgt_layout=1).
     if int16_mode:
         input_words = pack_i16_to_words(input_nhwc)
-        wgt_words = pack_conv_weights_i16(weight_ohwi, out_c, k_depth, OC_MAJOR)
+        wgt_words = pack_conv_weights_i16(weight_ohwi, out_c, k_depth, K_MAJOR)
         output_words = pack_i16_to_words(out)
     else:
         input_words = pack_i8_to_words(input_nhwc)
-        wgt_words = pack_conv_weights_i8(weight_ohwi, out_c, k_depth, OC_MAJOR)
+        wgt_words = pack_conv_weights_i8(weight_ohwi, out_c, k_depth, K_MAJOR)
         output_words = pack_i8_to_words(out)
     param_words = pack_params_for_sram(M_arr, S_arr, bias_arr, zp_arr, out_c)
 
@@ -1477,6 +1477,7 @@ def gen_deconv_test(in_h=4, in_w=4, in_c=4, out_c=4,
 
     meta = {
         'op_type': 6,
+        'wgt_layout': 1,
         'data_type': cfg['data_type'],
         'in_h': in_h, 'in_w': in_w, 'in_c': in_c,
         'out_h': out_h, 'out_w': out_w, 'out_c': out_c,

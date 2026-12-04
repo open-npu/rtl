@@ -27,6 +27,11 @@ module npu_wb_to_axi4 #(
     input  wire [(DATA_W/8)-1:0] wb_sel_i,
     input  wire [2:0]            wb_cti_i,
     input  wire [4:0]            wb_burst_beats_i,
+    input  wire                  wb_la_mode_i,
+    input  wire                  wb_la_valid_i,
+    input  wire [ADDR_W-1:0]     wb_la_adr_i,
+    input  wire [4:0]            wb_la_beats_i,
+    output wire                  wb_la_ready_o,
     output wire                  wb_ack_o,
     output wire [DATA_W-1:0]     wb_dat_o,
 
@@ -74,57 +79,142 @@ module npu_wb_to_axi4 #(
     assign m_axi_arsize  = AXSIZE_VAL;
     assign m_axi_arburst = 2'b01; // INCR
 
-    // ─── Read FSM ───
-    localparam RD_IDLE = 2'd0;
-    localparam RD_AR   = 2'd1;
-    localparam RD_DATA = 2'd2;
+    // ─── 4-Outstanding Pipelined Read Engine (Decoupled AR Issue + R Stream) ───
+    reg [ADDR_W-1:0] ar_q_addr [0:3];
+    reg [7:0]        ar_q_len  [0:3];
+    reg [1:0]        ar_q_wr;
+    reg [1:0]        ar_q_rd;
+    reg [2:0]        ar_q_cnt;
 
-    reg [1:0] rd_state;
-    reg [4:0] rd_rem_beats;
+    reg [4:0]        os_rem_q  [0:3];
+    reg [1:0]        os_wr;
+    reg [1:0]        os_rd;
+    reg [2:0]        os_cnt;
+    reg [4:0]        rd_cur_rem;
+    reg              rd_draining;
 
-    assign m_axi_rready = (rd_state == RD_DATA);
-    wire   wb_ack_rd    = (rd_state == RD_DATA) && m_axi_rvalid
+    wire [4:0] req_rd_beats = (wb_burst_beats_i == 5'd0) ? 5'd1 : wb_burst_beats_i;
+    wire [4:0] req_la_beats = (wb_la_beats_i    == 5'd0) ? 5'd1 : wb_la_beats_i;
+
+    assign wb_la_ready_o = wb_la_mode_i && !rd_draining && wb_cyc_i && !wb_we_i && (os_cnt < 3'd4);
+
+    wire single_rd_push  = (!wb_la_mode_i) && !rd_draining && wb_cyc_i && wb_stb_i && !wb_we_i && (os_cnt == 3'd0);
+    wire la_rd_push      = wb_la_valid_i && wb_la_ready_o;
+    wire q_push          = la_rd_push || single_rd_push;
+    wire [ADDR_W-1:0] push_addr  = wb_la_mode_i ? wb_la_adr_i : wb_adr_i;
+    wire [4:0]        push_beats = wb_la_mode_i ? req_la_beats : req_rd_beats;
+    wire [7:0]        push_arlen = {3'd0, push_beats - 5'd1};
+
+    wire has_launched = (os_cnt > ar_q_cnt);
+    assign m_axi_rready = has_launched && (rd_draining || (wb_cyc_i && wb_stb_i && !wb_we_i));
+    wire   wb_ack_rd    = (!rd_draining) && has_launched && m_axi_rvalid
                         && wb_cyc_i && wb_stb_i && !wb_we_i;
     assign wb_dat_o     = m_axi_rdata;
 
-    wire [4:0] req_rd_beats = (wb_burst_beats_i == 5'd0) ? 5'd1 : wb_burst_beats_i;
+    wire       r_fire       = m_axi_rvalid && m_axi_rready;
+    wire [4:0] cur_r_rem    = (rd_cur_rem == 5'd0) ? os_rem_q[os_rd] : rd_cur_rem;
+    wire       r_burst_done = r_fire && (m_axi_rlast || (cur_r_rem <= 5'd1));
+    wire       ar_slot_free = (!m_axi_arvalid) || m_axi_arready;
+    wire       abort_drop   = (!wb_cyc_i) && (os_cnt != 3'd0) && (!rd_draining);
 
+    integer qi;
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
-            rd_state      <= RD_IDLE;
-            rd_rem_beats  <= 5'd0;
+            ar_q_wr       <= 2'd0;
+            ar_q_rd       <= 2'd0;
+            ar_q_cnt      <= 3'd0;
+            os_wr         <= 2'd0;
+            os_rd         <= 2'd0;
+            os_cnt        <= 3'd0;
+            rd_cur_rem    <= 5'd0;
+            rd_draining   <= 1'b0;
             m_axi_araddr  <= {ADDR_W{1'b0}};
             m_axi_arlen   <= 8'd0;
             m_axi_arvalid <= 1'b0;
+            for (qi = 0; qi < 4; qi = qi + 1) begin
+                ar_q_addr[qi] <= {ADDR_W{1'b0}};
+                ar_q_len[qi]  <= 8'd0;
+                os_rem_q[qi]  <= 5'd1;
+            end
+        end else if (abort_drop) begin
+            // Drop unlaunched bursts in ar_q; silently drain already-launched AR bursts
+            ar_q_rd     <= ar_q_wr;
+            ar_q_cnt    <= 3'd0;
+            os_wr       <= os_wr - ar_q_cnt[1:0];
+            if (m_axi_arvalid && m_axi_arready)
+                m_axi_arvalid <= 1'b0;
+            if (r_fire) begin
+                if (r_burst_done) begin
+                    rd_cur_rem <= 5'd0;
+                    os_rd      <= os_rd + 2'd1;
+                end else begin
+                    rd_cur_rem <= cur_r_rem - 5'd1;
+                end
+            end
+            os_cnt      <= os_cnt - ar_q_cnt - (r_burst_done ? 3'd1 : 3'd0);
+            rd_draining <= ((os_cnt - ar_q_cnt - (r_burst_done ? 3'd1 : 3'd0)) != 3'd0);
         end else begin
-            case (rd_state)
-                RD_IDLE: begin
-                    if (wb_cyc_i && wb_stb_i && !wb_we_i) begin
-                        m_axi_araddr  <= wb_adr_i;
-                        m_axi_arlen   <= {3'd0, req_rd_beats - 5'd1};
+            // 1. AR queue + registered m_axi_ar* driver
+            if (ar_q_cnt != 3'd0) begin
+                if (ar_slot_free) begin
+                    m_axi_arvalid <= 1'b1;
+                    m_axi_araddr  <= ar_q_addr[ar_q_rd];
+                    m_axi_arlen   <= ar_q_len[ar_q_rd];
+                    ar_q_rd       <= ar_q_rd + 2'd1;
+                    if (q_push) begin
+                        ar_q_addr[ar_q_wr] <= push_addr;
+                        ar_q_len[ar_q_wr]  <= push_arlen;
+                        ar_q_wr            <= ar_q_wr + 2'd1;
+                    end else begin
+                        ar_q_cnt <= ar_q_cnt - 3'd1;
+                    end
+                end else if (q_push) begin
+                    ar_q_addr[ar_q_wr] <= push_addr;
+                    ar_q_len[ar_q_wr]  <= push_arlen;
+                    ar_q_wr            <= ar_q_wr + 2'd1;
+                    ar_q_cnt           <= ar_q_cnt + 3'd1;
+                end
+            end else begin
+                // ar_q_cnt == 0: 0-cycle bypass straight onto m_axi_ar* when slot free
+                if (q_push) begin
+                    if (ar_slot_free) begin
                         m_axi_arvalid <= 1'b1;
-                        rd_rem_beats  <= req_rd_beats;
-                        rd_state      <= RD_AR;
+                        m_axi_araddr  <= push_addr;
+                        m_axi_arlen   <= push_arlen;
+                    end else begin
+                        ar_q_addr[ar_q_wr] <= push_addr;
+                        ar_q_len[ar_q_wr]  <= push_arlen;
+                        ar_q_wr            <= ar_q_wr + 2'd1;
+                        ar_q_cnt           <= 3'd1;
                     end
+                end else if (m_axi_arvalid && m_axi_arready) begin
+                    m_axi_arvalid <= 1'b0;
                 end
+            end
 
-                RD_AR: begin
-                    if (m_axi_arvalid && m_axi_arready) begin
-                        m_axi_arvalid <= 1'b0;
-                        rd_state      <= RD_DATA;
-                    end
+            // 2. Outstanding burst tracking & R-channel retirement
+            if (q_push) begin
+                os_rem_q[os_wr] <= push_beats;
+                os_wr           <= os_wr + 2'd1;
+            end
+
+            if (r_fire) begin
+                if (r_burst_done) begin
+                    rd_cur_rem <= 5'd0;
+                    os_rd      <= os_rd + 2'd1;
+                end else begin
+                    rd_cur_rem <= cur_r_rem - 5'd1;
                 end
+            end
 
-                RD_DATA: begin
-                    if (m_axi_rvalid && m_axi_rready) begin
-                        if (m_axi_rlast || (rd_rem_beats <= 5'd1))
-                            rd_state <= RD_IDLE;
-                        else
-                            rd_rem_beats <= rd_rem_beats - 5'd1;
-                    end
+            case ({q_push, r_burst_done})
+                2'b10: os_cnt <= os_cnt + 3'd1;
+                2'b01: begin
+                    os_cnt <= os_cnt - 3'd1;
+                    if (os_cnt <= 3'd1)
+                        rd_draining <= 1'b0;
                 end
-
-                default: rd_state <= RD_IDLE;
+                default: ;
             endcase
         end
     end

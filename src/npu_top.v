@@ -82,6 +82,9 @@ module npu_top #(
     output wire [DMA_DATA_W-1:0]     wb_mst_dat_o,
     output wire [(DMA_DATA_W/8)-1:0] wb_mst_sel_o,
     output wire [2:0]                wb_mst_cti_o,
+    output wire                      wb_mst_pf_valid_o,
+    output wire [31:0]               wb_mst_pf_adr_o,
+    output wire                      wb_mst_pf_we_o,
     input  wire                      wb_mst_ack_i,
     input  wire [DMA_DATA_W-1:0]     wb_mst_dat_i,
 `endif
@@ -146,7 +149,7 @@ module npu_top #(
     wire [31:0] reg_layer_mode, reg_in_dim_hw, reg_in_dim_c;
     wire [31:0] reg_out_dim_hw, reg_out_dim_c, reg_kernel_size;
     wire [31:0] reg_stride, reg_padding, reg_pool_cfg;
-    wire [31:0] reg_resize_cfg, reg_concat_cfg;
+    wire [31:0] reg_resize_cfg, reg_deconv_cfg, reg_concat_cfg;
     wire [31:0] reg_tile_cfg, reg_tile_count, reg_sram_base;
 
     // --- CSR DMA Config outputs ---
@@ -272,6 +275,17 @@ module npu_top #(
     wire [15:0] st_dma_row_len, st_dma_row_count, st_dma_src_row_len;
     wire        rd_dma_busy, rd_dma_done;
     wire        wr_dma_busy, wr_dma_done;
+
+    // --- Hardware Command Queue (CMDQ) ---
+    wire        cmdq_csr_we;
+    wire [11:0] cmdq_csr_addr;
+    wire [31:0] cmdq_csr_wdata;
+    wire        cmdq_busy, cmdq_done, cmdq_error, cmdq_done_pulse;
+    wire [15:0] cmdq_steps_done;
+    wire        cmdq_addr_upd_en;
+    wire [31:0] cmdq_addr_upd;
+    wire        cmdq_start, cmdq_step_en, cmdq_state_rst;
+    wire [31:0] reg_cmdq_addr;
 
     // --- Controller ↔ Compute ---
     wire        compute_start, compute_done;
@@ -580,6 +594,7 @@ module npu_top #(
         .reg_padding    (reg_padding),
         .reg_pool_cfg   (reg_pool_cfg),
         .reg_resize_cfg (reg_resize_cfg),
+        .reg_deconv_cfg (reg_deconv_cfg),
         .reg_concat_cfg (reg_concat_cfg),
         .reg_tile_cfg   (reg_tile_cfg),
         .reg_tile_count (reg_tile_count),
@@ -661,7 +676,21 @@ module npu_top #(
         .reg_super_in_xfer_0    (reg_super_in_xfer_0),
         .reg_super_in_xfer_1    (reg_super_in_xfer_1),
         .reg_super_in_row_w     (reg_super_in_row_w),
-        .reg_super_in_col_w     (reg_super_in_col_w)
+        .reg_super_in_col_w     (reg_super_in_col_w),
+        .cmdq_csr_we            (cmdq_csr_we),
+        .cmdq_csr_addr          (cmdq_csr_addr),
+        .cmdq_csr_wdata         (cmdq_csr_wdata),
+        .cmdq_busy              (cmdq_busy),
+        .cmdq_done              (cmdq_done),
+        .cmdq_error             (cmdq_error),
+        .cmdq_done_pulse        (cmdq_done_pulse),
+        .cmdq_steps_done        (cmdq_steps_done),
+        .cmdq_addr_upd_en       (cmdq_addr_upd_en),
+        .cmdq_addr_upd          (cmdq_addr_upd),
+        .cmdq_start             (cmdq_start),
+        .cmdq_step_en           (cmdq_step_en),
+        .cmdq_state_rst         (cmdq_state_rst),
+        .reg_cmdq_addr          (reg_cmdq_addr)
     );
 
     // ════════════════════════════════════════════════════════════════════
@@ -857,6 +886,14 @@ module npu_top #(
     wire [4:0]            wr_wb_burst_beats;
     wire                  wr_wb_ack;
 
+    wire                  cq_wb_cyc, cq_wb_stb, cq_wb_we;
+    wire [31:0]           cq_wb_adr;
+    wire [DMA_DATA_W-1:0] cq_wb_dat;
+    wire [DMA_SEL_W-1:0]  cq_wb_sel;
+    wire [2:0]            cq_wb_cti;
+    wire [4:0]            cq_wb_burst_beats;
+    wire                  cq_wb_ack;
+
     wire                  arb_wb_cyc, arb_wb_stb, arb_wb_we;
     wire [31:0]           arb_wb_adr;
     wire [DMA_DATA_W-1:0] arb_wb_dat_o, arb_wb_dat_i;
@@ -864,6 +901,14 @@ module npu_top #(
     wire [2:0]            arb_wb_cti;
     wire [4:0]            arb_wb_burst_beats;
     wire                  arb_wb_ack;
+
+    wire                  rd_la_valid, rd_la_ready;
+    wire [31:0]           rd_la_addr;
+    wire [4:0]            rd_la_beats;
+    wire                  rd_pf_valid, rd_pf_we;
+    wire [31:0]           rd_pf_addr;
+    wire                  wr_pf_valid, wr_pf_we;
+    wire [31:0]           wr_pf_addr;
 
     wire        wr_use_bg = st_dma_active || st_dma_start;
     assign      dma_busy  = rd_dma_busy || wr_dma_busy;
@@ -912,7 +957,14 @@ module npu_top #(
         .sram_wide_en   (),
         .sram_wide_addr (),
         .sram_rdata_wide({`SRAM_B_WIDTH{1'b0}}),
-        .sram_wide_wait (1'b0)
+        .sram_wide_wait (1'b0),
+        .la_valid_o     (rd_la_valid),
+        .la_addr_o      (rd_la_addr),
+        .la_beats_o     (rd_la_beats),
+        .la_ready_i     (rd_la_ready),
+        .pf_valid_o     (rd_pf_valid),
+        .pf_addr_o      (rd_pf_addr),
+        .pf_we_o        (rd_pf_we)
     );
 
     npu_dma #(
@@ -958,48 +1010,107 @@ module npu_top #(
         .sram_wide_en   (dma_sram_wide_en),
         .sram_wide_addr (dma_sram_wide_addr),
         .sram_rdata_wide(dma_sram_rdata_wide),
-        .sram_wide_wait (compute_uses_ofm_b)
+        .sram_wide_wait (compute_uses_ofm_b),
+        .la_valid_o     (),
+        .la_addr_o      (),
+        .la_beats_o     (),
+        .la_ready_i     (1'b0),
+        .pf_valid_o     (wr_pf_valid),
+        .pf_addr_o      (wr_pf_addr),
+        .pf_we_o        (wr_pf_we)
     );
 
-    // Zero-latency, burst-atomic round-robin Wishbone B4 arbiter
-    reg  wb_locked;
-    reg  wb_owner_wr;
-    reg  wb_rr_last_wr;
-    wire cur_owner_active = wb_locked && (wb_owner_wr ? wr_wb_cyc : rd_wb_cyc);
-    wire grant_wr = cur_owner_active ? wb_owner_wr
-                  : (rd_wb_cyc && wr_wb_cyc) ? ~wb_rr_last_wr
-                  : wr_wb_cyc;
-    wire any_wb_req = rd_wb_cyc || wr_wb_cyc;
+    npu_cmdq #(
+        .ADDR_W (32),
+        .DATA_W (DMA_DATA_W)
+    ) u_cmdq (
+        .clk                 (clk),
+        .rst_n               (rst_n),
+        .cmdq_start          (cmdq_start),
+        .cmdq_step_en        (cmdq_step_en),
+        .cmdq_state_rst      (cmdq_state_rst),
+        .cmdq_addr_in        (reg_cmdq_addr),
+        .cmdq_addr_upd_en    (cmdq_addr_upd_en),
+        .cmdq_addr_upd       (cmdq_addr_upd),
+        .ctrl_start          (ctrl_start),
+        .ctrl_abort          (ctrl_abort),
+        .ctrl_soft_rst       (ctrl_soft_rst),
+        .hw_busy             (hw_busy),
+        .hw_done             (hw_done),
+        .hw_error            (hw_error),
+        .hw_next_param_ready (next_param_ready),
+        .dma_bus_busy        (dma_busy || dma_start || st_dma_start),
+        .cmdq_busy           (cmdq_busy),
+        .cmdq_done           (cmdq_done),
+        .cmdq_error          (cmdq_error),
+        .cmdq_done_pulse     (cmdq_done_pulse),
+        .cmdq_steps_done     (cmdq_steps_done),
+        .csr_we              (cmdq_csr_we),
+        .csr_addr            (cmdq_csr_addr),
+        .csr_wdata           (cmdq_csr_wdata),
+        .wb_cyc_o            (cq_wb_cyc),
+        .wb_stb_o            (cq_wb_stb),
+        .wb_we_o             (cq_wb_we),
+        .wb_adr_o            (cq_wb_adr),
+        .wb_dat_o            (cq_wb_dat),
+        .wb_sel_o            (cq_wb_sel),
+        .wb_cti_o            (cq_wb_cti),
+        .wb_burst_beats_o    (cq_wb_burst_beats),
+        .wb_ack_i            (cq_wb_ack),
+        .wb_dat_i            (arb_wb_dat_i)
+    );
+
+    // Zero-latency, burst-atomic Wishbone B4 arbiter:
+    // Data DMAs (0=rd, 1=wr) share round-robin priority; CMDQ (2=cq) uses idle slots.
+    reg        wb_locked;
+    reg  [1:0] wb_owner;
+    reg        wb_rr_last_wr;
+    wire       cur_owner_active = wb_locked
+                               && ((wb_owner == 2'd2) ? cq_wb_cyc
+                                 : (wb_owner == 2'd1) ? wr_wb_cyc
+                                                      : rd_wb_cyc);
+    wire [1:0] grant_sel = cur_owner_active            ? wb_owner
+                         : (rd_wb_cyc && wr_wb_cyc)    ? (wb_rr_last_wr ? 2'd0 : 2'd1)
+                         : wr_wb_cyc                   ? 2'd1
+                         : rd_wb_cyc                   ? 2'd0
+                         : cq_wb_cyc                   ? 2'd2
+                                                       : 2'd0;
+    wire       any_wb_req = rd_wb_cyc || wr_wb_cyc || cq_wb_cyc;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             wb_locked     <= 1'b0;
-            wb_owner_wr   <= 1'b0;
+            wb_owner      <= 2'd0;
             wb_rr_last_wr <= 1'b0;
         end else if (ctrl_soft_rst || ctrl_abort) begin
             wb_locked     <= 1'b0;
-            wb_owner_wr   <= 1'b0;
+            wb_owner      <= 2'd0;
             wb_rr_last_wr <= 1'b0;
         end else begin
-            wb_locked   <= any_wb_req;
-            wb_owner_wr <= grant_wr;
-            if (any_wb_req)
-                wb_rr_last_wr <= grant_wr;
+            wb_locked <= any_wb_req;
+            wb_owner  <= grant_sel;
+            if (rd_wb_cyc || wr_wb_cyc)
+                wb_rr_last_wr <= (grant_sel == 2'd1);
         end
     end
 
-    assign arb_wb_cyc         = grant_wr ? wr_wb_cyc         : rd_wb_cyc;
-    assign arb_wb_stb         = grant_wr ? wr_wb_stb         : rd_wb_stb;
-    assign arb_wb_we          = grant_wr ? wr_wb_we          : rd_wb_we;
-    assign arb_wb_adr         = grant_wr ? wr_wb_adr         : rd_wb_adr;
-    assign arb_wb_dat_o       = grant_wr ? wr_wb_dat         : rd_wb_dat;
-    assign arb_wb_sel         = grant_wr ? wr_wb_sel         : rd_wb_sel;
-    assign arb_wb_cti         = grant_wr ? wr_wb_cti         : rd_wb_cti;
-    assign arb_wb_burst_beats = grant_wr ? wr_wb_burst_beats : rd_wb_burst_beats;
-    assign rd_wb_ack          = !grant_wr && arb_wb_ack;
-    assign wr_wb_ack          =  grant_wr && arb_wb_ack;
+    assign arb_wb_cyc         = (grant_sel == 2'd2) ? cq_wb_cyc         : (grant_sel == 2'd1) ? wr_wb_cyc         : rd_wb_cyc;
+    assign arb_wb_stb         = (grant_sel == 2'd2) ? cq_wb_stb         : (grant_sel == 2'd1) ? wr_wb_stb         : rd_wb_stb;
+    assign arb_wb_we          = (grant_sel == 2'd2) ? cq_wb_we          : (grant_sel == 2'd1) ? wr_wb_we          : rd_wb_we;
+    assign arb_wb_adr         = (grant_sel == 2'd2) ? cq_wb_adr         : (grant_sel == 2'd1) ? wr_wb_adr         : rd_wb_adr;
+    assign arb_wb_dat_o       = (grant_sel == 2'd2) ? cq_wb_dat         : (grant_sel == 2'd1) ? wr_wb_dat         : rd_wb_dat;
+    assign arb_wb_sel         = (grant_sel == 2'd2) ? cq_wb_sel         : (grant_sel == 2'd1) ? wr_wb_sel         : rd_wb_sel;
+    assign arb_wb_cti         = (grant_sel == 2'd2) ? cq_wb_cti         : (grant_sel == 2'd1) ? wr_wb_cti         : rd_wb_cti;
+    assign arb_wb_burst_beats = (grant_sel == 2'd2) ? cq_wb_burst_beats : (grant_sel == 2'd1) ? wr_wb_burst_beats : rd_wb_burst_beats;
+    assign rd_wb_ack          = (grant_sel == 2'd0) && arb_wb_ack;
+    assign wr_wb_ack          = (grant_sel == 2'd1) && arb_wb_ack;
+    assign cq_wb_ack          = (grant_sel == 2'd2) && arb_wb_ack;
 
 `ifdef DMA_AXI4
+    wire _unused_pf = &{1'b0, rd_pf_valid, rd_pf_addr, rd_pf_we, wr_pf_valid, wr_pf_addr, wr_pf_we};
+    wire axi_la_ready;
+    assign rd_la_ready = (grant_sel == 2'd0) && axi_la_ready;
+
     npu_wb_to_axi4 #(
         .ADDR_W (32),
         .DATA_W (DMA_DATA_W)
@@ -1014,6 +1125,11 @@ module npu_top #(
         .wb_sel_i         (arb_wb_sel),
         .wb_cti_i         (arb_wb_cti),
         .wb_burst_beats_i (arb_wb_burst_beats),
+        .wb_la_mode_i     (grant_sel == 2'd0),
+        .wb_la_valid_i    ((grant_sel == 2'd0) && rd_la_valid),
+        .wb_la_adr_i      (rd_la_addr),
+        .wb_la_beats_i    (rd_la_beats),
+        .wb_la_ready_o    (axi_la_ready),
         .wb_ack_o         (arb_wb_ack),
         .wb_dat_o         (arb_wb_dat_i),
         .m_axi_awaddr     (m_axi_awaddr),
@@ -1043,16 +1159,20 @@ module npu_top #(
         .m_axi_rready     (m_axi_rready)
     );
 `else
-    wire _unused_burst_beats = &{1'b0, arb_wb_burst_beats};
-    assign wb_mst_cyc_o = arb_wb_cyc;
-    assign wb_mst_stb_o = arb_wb_stb;
-    assign wb_mst_we_o  = arb_wb_we;
-    assign wb_mst_adr_o = arb_wb_adr;
-    assign wb_mst_dat_o = arb_wb_dat_o;
-    assign wb_mst_sel_o = arb_wb_sel;
-    assign wb_mst_cti_o = arb_wb_cti;
-    assign arb_wb_ack   = wb_mst_ack_i;
-    assign arb_wb_dat_i = wb_mst_dat_i;
+    wire _unused_burst_beats = &{1'b0, arb_wb_burst_beats, rd_la_valid, rd_la_addr, rd_la_beats};
+    assign rd_la_ready       = 1'b0;
+    assign wb_mst_cyc_o      = arb_wb_cyc;
+    assign wb_mst_stb_o      = arb_wb_stb;
+    assign wb_mst_we_o       = arb_wb_we;
+    assign wb_mst_adr_o      = arb_wb_adr;
+    assign wb_mst_dat_o      = arb_wb_dat_o;
+    assign wb_mst_sel_o      = arb_wb_sel;
+    assign wb_mst_cti_o      = arb_wb_cti;
+    assign wb_mst_pf_valid_o = (grant_sel == 2'd1) ? wr_pf_valid : ((grant_sel == 2'd0) ? rd_pf_valid : 1'b0);
+    assign wb_mst_pf_adr_o   = (grant_sel == 2'd1) ? wr_pf_addr  : rd_pf_addr;
+    assign wb_mst_pf_we_o    = (grant_sel == 2'd1) ? wr_pf_we    : rd_pf_we;
+    assign arb_wb_ack        = wb_mst_ack_i;
+    assign arb_wb_dat_i      = wb_mst_dat_i;
 `endif
 
     // ════════════════════════════════════════════════════════════════════
@@ -1365,7 +1485,7 @@ module npu_top #(
         .cfg_wgt_base   (compute_wgt_base[WGT_ADDR_W-1:0]),
         .cfg_wgt_depth  (eff_wgt_depth),
         .cfg_pool_cfg   (reg_pool_cfg),
-        .cfg_resize_cfg (reg_resize_cfg),
+        .cfg_resize_cfg ((reg_layer_mode[3:0] == 4'd6) ? reg_deconv_cfg : reg_resize_cfg),
         .cfg_concat_cfg (reg_concat_cfg),
         .cfg_param_base (compute_param_base[PARAM_ADDR_W-1:0]),
         .cfg_2d_load    (npu_2d_load),  // 2D load when in_stride set

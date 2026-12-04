@@ -120,7 +120,13 @@ module tb_npu_bus_cfg;
         .irq_o         (irq)
     );
 
-    // AXI4 Slave memory model with randomized ready stalls & burst protocol checks
+    // 4-Outstanding AXI4 Slave memory model with randomized ready stalls & burst protocol checks
+    reg [31:0] ar_f_addr [0:3];
+    reg [7:0]  ar_f_len  [0:3];
+    reg [1:0]  ar_f_wr;
+    reg [1:0]  ar_f_rd;
+    reg [2:0]  ar_f_cnt;
+
     reg        rd_active;
     reg [31:0] rd_addr;
     reg [7:0]  rd_rem;
@@ -129,38 +135,65 @@ module tb_npu_bus_cfg;
     reg [31:0] wr_addr;
     reg [7:0]  wr_rem;
 
-    assign m_axi_arready = !rd_active && lfsr[0];
+    assign m_axi_arready = (ar_f_cnt < 3'd4) && lfsr[0];
     assign m_axi_awready = !wr_active && !m_axi_bvalid && lfsr[1];
     assign m_axi_wready  = wr_active && lfsr[2];
 
-    integer ln, by;
+    wire ar_accept   = m_axi_arvalid && m_axi_arready;
+    wire rd_finishes = rd_active && (!m_axi_rvalid || m_axi_rready) && m_axi_rvalid && m_axi_rlast;
+    wire rd_pop_next = (!rd_active || rd_finishes) && (ar_f_cnt != 3'd0);
+
+    integer ln, by, fi;
     reg [31:0] w_idx_r, w_idx_w, old_w, new_w;
 
     always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
+            ar_f_wr      <= 2'd0;
+            ar_f_rd      <= 2'd0;
+            ar_f_cnt     <= 3'd0;
             rd_active    <= 1'b0;
             rd_addr      <= 32'd0;
             rd_rem       <= 8'd0;
             m_axi_rvalid <= 1'b0;
             m_axi_rlast  <= 1'b0;
             m_axi_rdata  <= {BUS_W{1'b0}};
+            for (fi = 0; fi < 4; fi = fi + 1) begin
+                ar_f_addr[fi] <= 32'd0;
+                ar_f_len[fi]  <= 8'd0;
+            end
 
             wr_active    <= 1'b0;
             wr_addr      <= 32'd0;
             wr_rem       <= 8'd0;
             m_axi_bvalid <= 1'b0;
         end else begin
-            // Read channel
-            if (m_axi_arvalid && m_axi_arready) begin
+            // 4-Outstanding AR queue push/pop
+            if (ar_accept) begin
                 if (m_axi_arburst !== 2'b01)
                     $fatal(1, "FAIL: unexpected ARBURST=%b", m_axi_arburst);
                 if ((1 << m_axi_arsize) != SEL_W)
                     $fatal(1, "FAIL: unexpected ARSIZE=%0d for SEL_W=%0d", m_axi_arsize, SEL_W);
                 if ((m_axi_araddr & (SEL_W - 1)) != 0)
                     $fatal(1, "FAIL: unaligned ARADDR=0x%08x for SEL_W=%0d", m_axi_araddr, SEL_W);
-                rd_active <= 1'b1;
-                rd_addr   <= m_axi_araddr;
-                rd_rem    <= m_axi_arlen;
+                ar_f_addr[ar_f_wr] <= m_axi_araddr;
+                ar_f_len[ar_f_wr]  <= m_axi_arlen;
+                ar_f_wr            <= ar_f_wr + 2'd1;
+            end
+
+            case ({ar_accept, rd_pop_next})
+                2'b10: ar_f_cnt <= ar_f_cnt + 3'd1;
+                2'b01: ar_f_cnt <= ar_f_cnt - 3'd1;
+                default: ;
+            endcase
+
+            // Read data channel
+            if (rd_pop_next) begin
+                m_axi_rvalid <= 1'b0;
+                m_axi_rlast  <= 1'b0;
+                rd_active    <= 1'b1;
+                rd_addr      <= ar_f_addr[ar_f_rd];
+                rd_rem       <= ar_f_len[ar_f_rd];
+                ar_f_rd      <= ar_f_rd + 2'd1;
             end else if (rd_active) begin
                 if (!m_axi_rvalid || m_axi_rready) begin
                     if (m_axi_rvalid && m_axi_rlast) begin
@@ -661,6 +694,146 @@ module tb_npu_bus_cfg;
         end
     endtask
 
+    // Run 2-layer back-to-back autonomous Command Queue (npu_cmdq) over 8x16x8 = 1024B
+    // (256 words = 64 beats @ 128b = 4 full 16-beat bursts -> exercises 4-outstanding AR
+    // pipeline + CMDQ burst FIFO + dynamic PBC + IRQ_CMDQ_DONE with zero CPU intervention!)
+    task run_cmdq_multi_burst_test(
+        input [31:0] in_byte_addr,
+        input [31:0] mid_byte_addr,
+        input [31:0] out_byte_addr,
+        input [31:0] wgt_byte_addr,
+        input [31:0] prm_byte_addr,
+        input [31:0] cmdq_byte_addr
+    );
+        integer i, ch, p, timeout;
+        reg [31:0] in_w, mid_w, out_w, wgt_w, prm_w, cq_w;
+        reg [31:0] cq_st, irq_st, exp_w, got_w;
+        reg [7:0]  v0, v1, v2, v3;
+        begin
+            in_w  = in_byte_addr  >> 2;
+            mid_w = mid_byte_addr >> 2;
+            out_w = out_byte_addr >> 2;
+            wgt_w = wgt_byte_addr >> 2;
+            prm_w = prm_byte_addr >> 2;
+            cq_w  = cmdq_byte_addr >> 2;
+
+            // Populate 8x16x8 = 256 words input (values 1..25) -> 4*in + 30 <= 130? clamp 127!
+            // Keep values 1..20 so 4*20 + 30 = 110 <= 127 (exact linear verification)
+            for (i = 0; i < 256; i = i + 1) begin
+                v0 = ((i * 4 + 0) % 20) + 1;
+                v1 = ((i * 4 + 1) % 20) + 1;
+                v2 = ((i * 4 + 2) % 20) + 1;
+                v3 = ((i * 4 + 3) % 20) + 1;
+                ext_mem[in_w + i]  = {v3, v2, v1, v0};
+                ext_mem[mid_w + i] = 32'd0;
+                ext_mem[out_w + i] = 32'hDEAD_BEEF;
+            end
+
+            // Weights: 1x1 Conv2D 8->8 identity * 2
+            for (i = 0; i < 16; i = i + 1)
+                ext_mem[wgt_w + i] = 32'd0;
+            for (ch = 0; ch < 8; ch = ch + 1) begin
+                i = (ch * 8 + ch) >> 2;
+                ext_mem[wgt_w + i] = ext_mem[wgt_w + i] | (32'd2 << (((ch * 8 + ch) & 3) * 8));
+            end
+            for (ch = 0; ch < 8; ch = ch + 1) begin
+                ext_mem[prm_w + ch*4 + 0] = 32'h0000_0001;
+                ext_mem[prm_w + ch*4 + 1] = 32'h000A_0000;
+                ext_mem[prm_w + ch*4 + 2] = 32'd0;
+                ext_mem[prm_w + ch*4 + 3] = 32'd0;
+            end
+
+            // Build 2-step autonomous command stream in ext_mem[cq_w...]
+            p = 0;
+            // Step 0: flags = FLG_SOFT_RST(1) | FLG_DYNAMIC_PBC(2) | FLG_LOGICAL_END(16) = 0x0013, n_pairs = 41
+            ext_mem[cq_w + p] = (32'h0013 << 16) | 32'd41; p = p + 1;
+            ext_mem[cq_w + p] = 32'h040; ext_mem[cq_w + p + 1] = 32'h0;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h14C; ext_mem[cq_w + p + 1] = 32'h1;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h044; ext_mem[cq_w + p + 1] = {16'd8, 16'd16};p = p + 2;
+            ext_mem[cq_w + p] = 32'h048; ext_mem[cq_w + p + 1] = 32'd8;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h04C; ext_mem[cq_w + p + 1] = {16'd8, 16'd16};p = p + 2;
+            ext_mem[cq_w + p] = 32'h050; ext_mem[cq_w + p + 1] = 32'd8;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h054; ext_mem[cq_w + p + 1] = 32'h0000_0101;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h058; ext_mem[cq_w + p + 1] = 32'h0000_0101;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h05C; ext_mem[cq_w + p + 1] = 32'd0;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h070; ext_mem[cq_w + p + 1] = {16'd16, 16'd8};p = p + 2;
+            ext_mem[cq_w + p] = 32'h074; ext_mem[cq_w + p + 1] = {16'd1, 16'd1}; p = p + 2;
+            ext_mem[cq_w + p] = 32'h078; ext_mem[cq_w + p + 1] = 32'd0;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h100; ext_mem[cq_w + p + 1] = in_byte_addr;   p = p + 2;
+            ext_mem[cq_w + p] = 32'h104; ext_mem[cq_w + p + 1] = mid_byte_addr;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h108; ext_mem[cq_w + p + 1] = wgt_byte_addr;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h10C; ext_mem[cq_w + p + 1] = prm_byte_addr;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h110; ext_mem[cq_w + p + 1] = 32'd0;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h114; ext_mem[cq_w + p + 1] = 32'd0;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h118; ext_mem[cq_w + p + 1] = 32'd0;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h128; ext_mem[cq_w + p + 1] = 32'd1024;       p = p + 2;
+            ext_mem[cq_w + p] = 32'h12C; ext_mem[cq_w + p + 1] = 32'd64;         p = p + 2;
+            ext_mem[cq_w + p] = 32'h130; ext_mem[cq_w + p + 1] = 32'd1024;       p = p + 2;
+            ext_mem[cq_w + p] = 32'h180; ext_mem[cq_w + p + 1] = 32'h0000_0060;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h188; ext_mem[cq_w + p + 1] = 32'd8;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h18C; ext_mem[cq_w + p + 1] = 32'h0000_7F80;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h07C; ext_mem[cq_w + p + 1] = 32'h0001_0001;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h080; ext_mem[cq_w + p + 1] = 32'h0000_0001;  p = p + 2;
+            ext_mem[cq_w + p] = 32'h084; ext_mem[cq_w + p + 1] = 32'd8;          p = p + 2;
+            ext_mem[cq_w + p] = 32'h088; ext_mem[cq_w + p + 1] = 32'd128;        p = p + 2;
+            ext_mem[cq_w + p] = 32'h08C; ext_mem[cq_w + p + 1] = 32'd256;        p = p + 2;
+            ext_mem[cq_w + p] = 32'h090; ext_mem[cq_w + p + 1] = {16'd16, 16'd8};p = p + 2;
+            ext_mem[cq_w + p] = 32'h094; ext_mem[cq_w + p + 1] = 32'd128;        p = p + 2;
+            ext_mem[cq_w + p] = 32'h098; ext_mem[cq_w + p + 1] = 32'd128;        p = p + 2;
+            ext_mem[cq_w + p] = 32'h09C; ext_mem[cq_w + p + 1] = 32'd128;        p = p + 2;
+            ext_mem[cq_w + p] = 32'h0A0; ext_mem[cq_w + p + 1] = 32'd128;        p = p + 2;
+            ext_mem[cq_w + p] = 32'h0A4; ext_mem[cq_w + p + 1] = {16'd0, 16'd32};p = p + 2;
+            ext_mem[cq_w + p] = 32'h0A8; ext_mem[cq_w + p + 1] = {16'd256, 16'd256}; p = p + 2;
+            ext_mem[cq_w + p] = 32'h0AC; ext_mem[cq_w + p + 1] = {16'd256, 16'd256}; p = p + 2;
+            ext_mem[cq_w + p] = 32'h0D0; ext_mem[cq_w + p + 1] = {16'd32, 16'd32};   p = p + 2;
+            ext_mem[cq_w + p] = 32'h0D4; ext_mem[cq_w + p + 1] = {16'd256, 16'd256}; p = p + 2;
+            ext_mem[cq_w + p] = 32'h13C; ext_mem[cq_w + p + 1] = {16'd8, 16'd16};    p = p + 2;
+
+            // Step 1 (delta CSRs only!): mid -> out
+            ext_mem[cq_w + p] = (32'h0013 << 16) | 32'd2; p = p + 1;
+            ext_mem[cq_w + p] = 32'h100; ext_mem[cq_w + p + 1] = mid_byte_addr; p = p + 2;
+            ext_mem[cq_w + p] = 32'h104; ext_mem[cq_w + p + 1] = out_byte_addr; p = p + 2;
+
+            // End sentinel
+            ext_mem[cq_w + p] = 32'hFFFF_FFFF;
+
+            // Launch autonomous CMDQ (reset state + start)
+            csr_write(12'h00C, 32'h0000_000F);        // clear sticky IRQ_STATUS
+            csr_write(12'h1E8, 32'h0000_0004);        // CMDQ_STATE_RST
+            csr_write(12'h1E4, cmdq_byte_addr);       // REG_CMDQ_ADDR
+            csr_write(12'h1E8, 32'h0000_0001);        // CMDQ_START (full autonomous)
+
+            timeout = 0;
+            cq_st = 32'd0;
+            while ((cq_st & 32'h2) == 0) begin        // wait CMDQ_STAT_DONE (bit 1)
+                csr_read(12'h1EC, cq_st);
+                if ((cq_st & 32'h4) != 0)
+                    $fatal(1, "FAIL: CMDQ_STAT_ERR asserted (cmdq_status=0x%08x)", cq_st);
+                timeout = timeout + 1;
+                if (timeout > 40000)
+                    $fatal(1, "FAIL: timeout waiting for CMDQ_DONE (cmdq_status=0x%08x)", cq_st);
+            end
+
+            if ((cq_st >> 16) !== 32'd2)
+                $fatal(1, "FAIL: CMDQ steps_done=%0d want 2", cq_st >> 16);
+            csr_read(12'h00C, irq_st);
+            if ((irq_st & 32'h9) !== 32'h9)           // IRQ_CMDQ_DONE(8) | IRQ_DONE(1)
+                $fatal(1, "FAIL: IRQ_STATUS=0x%08x want bits 3 & 0 set", irq_st);
+
+            // Verify 2-layer output: out = 4*in + 30
+            for (i = 0; i < 256; i = i + 1) begin
+                v0 = 4 * (((i * 4 + 0) % 20) + 1) + 30;
+                v1 = 4 * (((i * 4 + 1) % 20) + 1) + 30;
+                v2 = 4 * (((i * 4 + 2) % 20) + 1) + 30;
+                v3 = 4 * (((i * 4 + 3) % 20) + 1) + 30;
+                exp_w = {v3, v2, v1, v0};
+                got_w = ext_mem[out_w + i];
+                if (got_w !== exp_w)
+                    $fatal(1, "FAIL: CMDQ out[%0d] got=0x%08x exp=0x%08x", i, got_w, exp_w);
+            end
+        end
+    endtask
+
     reg [31:0] hw_cfg;
     reg [1:0]  exp_dw_enc;
     reg        exp_proto;
@@ -692,6 +865,12 @@ module tb_npu_bus_cfg;
 
         // 4. 2x2 spatially tiled 2D NHWC LOAD & STORE with 40B/row (unaligned row pitch + border clip)
         run_tiled_2d_conv_test(32'h0001_2004, 32'h0001_3000, 32'h0001_4000, 32'h0001_500C);
+
+        // 5. Autonomous 2-layer CMDQ + 4-Outstanding multi-burst DMA test (1024B = 4x16-beat bursts)
+        run_cmdq_multi_burst_test(
+            32'h0001_8000, 32'h0001_9000, 32'h0001_A000,
+            32'h0001_B000, 32'h0001_C000, 32'h0001_D000
+        );
 
         $display("PASS: tb_npu_bus_cfg (BUS_W=%0d, PROTO=%s, HW_CONFIG=0x%08x)",
                  BUS_W, exp_proto ? "AXI4" : "WB", hw_cfg);

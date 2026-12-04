@@ -100,6 +100,7 @@ module npu_csr #(
     output wire [DATA_W-1:0]   reg_padding,
     output wire [DATA_W-1:0]   reg_pool_cfg,
     output wire [DATA_W-1:0]   reg_resize_cfg,
+    output wire [DATA_W-1:0]   reg_deconv_cfg,
     output wire [DATA_W-1:0]   reg_concat_cfg,
     output wire [DATA_W-1:0]   reg_tile_cfg,
     output wire [DATA_W-1:0]   reg_tile_count,
@@ -184,12 +185,32 @@ module npu_csr #(
     output wire [DATA_W-1:0]   reg_super_in_xfer_0,
     output wire [DATA_W-1:0]   reg_super_in_xfer_1,
     output wire [DATA_W-1:0]   reg_super_in_row_w,
-    output wire [DATA_W-1:0]   reg_super_in_col_w
+    output wire [DATA_W-1:0]   reg_super_in_col_w,
+
+    // ─── Hardware Command Queue Interface ───
+    input  wire                cmdq_csr_we,
+    input  wire [ADDR_W-1:0]   cmdq_csr_addr,
+    input  wire [DATA_W-1:0]   cmdq_csr_wdata,
+    input  wire                cmdq_busy,
+    input  wire                cmdq_done,
+    input  wire                cmdq_error,
+    input  wire                cmdq_done_pulse,
+    input  wire [15:0]         cmdq_steps_done,
+    input  wire                cmdq_addr_upd_en,
+    input  wire [DATA_W-1:0]   cmdq_addr_upd,
+    output wire                cmdq_start,
+    output wire                cmdq_step_en,
+    output wire                cmdq_state_rst,
+    output wire [DATA_W-1:0]   reg_cmdq_addr
 );
 
     // ─── Internal address decoding ───
     wire valid_access = wb_cyc_i & wb_stb_i;
     wire [ADDR_W-1:0] addr = wb_adr_i;
+    wire wb_req_ready = valid_access && !wb_ack_o && !(cmdq_csr_we && wb_we_i);
+    wire wr_fire      = cmdq_csr_we || (wb_req_ready && wb_we_i);
+    wire [ADDR_W-1:0] wr_addr = cmdq_csr_we ? cmdq_csr_addr  : addr;
+    wire [DATA_W-1:0] wr_data = cmdq_csr_we ? cmdq_csr_wdata : wb_dat_i;
 
     // ─── Group 0: Control & Status Registers ───
     reg [DATA_W-1:0] r_ctrl;           // 0x000 — self-clearing bits
@@ -208,6 +229,7 @@ module npu_csr #(
     reg [DATA_W-1:0] r_padding;       // 0x05C
     reg [DATA_W-1:0] r_pool_cfg;      // 0x060
     reg [DATA_W-1:0] r_resize_cfg;    // 0x064
+    reg [DATA_W-1:0] r_deconv_cfg;    // 0x068
     reg [DATA_W-1:0] r_concat_cfg;    // 0x06C
     reg [DATA_W-1:0] r_tile_cfg;      // 0x070
     reg [DATA_W-1:0] r_tile_count;    // 0x074
@@ -244,11 +266,13 @@ module npu_csr #(
     reg [DATA_W-1:0] r_super_ctrl;
     reg [1:0]        r_super_active_slot;
     reg              r_super_frozen;
+    reg [DATA_W-1:0] r_cmdq_addr;     // 0x1E4
+    reg [DATA_W-1:0] r_cmdq_ctrl;     // 0x1E8 ([0]=start pulse, [1]=step_en, [2]=state_rst pulse)
     // Freeze on the bus acceptance edge, not one cycle later when r_ctrl[0]
     // becomes visible as ctrl_start. This closes the first legal Wishbone
     // write slot after START against descriptor/window selection mutation.
-    wire super_start_accept = valid_access && !wb_ack_o && wb_we_i
-                            && (addr == 12'h000) && wb_dat_i[0]
+    wire super_start_accept = wr_fire
+                            && (wr_addr == 12'h000) && wr_data[0]
                             && r_super_ctrl[0];
     // 0x400-0x4FF: selected descriptor window (44 implemented words, 4 slots).
     // Slots 0..2 hold Conv1x1 -> DW3x3 -> Conv1x1; slot 3 holds optional residual Add.
@@ -356,10 +380,13 @@ module npu_csr #(
     localparam [15:0] PARAM_HALF_WORDS = PARAM_DEPTH_P / 2;
 
     // ─── IRQ generation ───
-    // Set on pulse, clear on W1C write
-    wire irq_done_set  = hw_done;
+    // Set on pulse, clear on W1C write. During autonomous CMDQ execution,
+    // suppress intermediate per-layer IRQ_DONE pulses and raise IRQ_DONE +
+    // IRQ_CMDQ_DONE together when the command stream finishes (or yields).
+    wire irq_done_set  = (hw_done && !cmdq_busy) || cmdq_done_pulse;
     wire irq_error_set = hw_error;
     wire irq_dma_set   = hw_dma_done;
+    wire irq_cmdq_set  = cmdq_done_pulse;
 
     // IRQ output = any enabled & pending
     assign irq_o = |(r_irq_status & r_irq_en);
@@ -370,6 +397,10 @@ module npu_csr #(
     assign ctrl_abort     = r_ctrl[1];
     assign ctrl_soft_rst  = r_ctrl[2];
     assign ctrl_auto_next = r_ctrl[3];
+    assign cmdq_start     = r_cmdq_ctrl[0];
+    assign cmdq_step_en   = r_cmdq_ctrl[1];
+    assign cmdq_state_rst = r_cmdq_ctrl[2];
+    assign reg_cmdq_addr  = r_cmdq_addr;
     assign ctrl_super_req = r_super_ctrl[0];
     assign ctrl_super_has_add = r_super_ctrl[3];
     assign ctrl_super_stream_param = r_super_ctrl[4];
@@ -403,6 +434,7 @@ module npu_csr #(
     assign reg_padding          = super_mux ? super_desc_active[7]  : r_padding;
     assign reg_pool_cfg         = super_mux ? super_desc_active[8]  : r_pool_cfg;
     assign reg_resize_cfg       = super_mux ? super_desc_active[9]  : r_resize_cfg;
+    assign reg_deconv_cfg       = super_mux ? super_desc_active[10] : r_deconv_cfg;
     assign reg_concat_cfg       = super_mux ? super_desc_active[11] : r_concat_cfg;
     assign reg_tile_cfg         = super_mux ? super_desc_active[12] : r_tile_cfg;
     assign reg_tile_count       = super_mux ? super_desc_active[13] : r_tile_count;
@@ -517,8 +549,13 @@ module npu_csr #(
     assign reg_super_in_col_w    = r_super_in_col_w;
 
     // ─── Status register (assembled from hw inputs) ───
-    wire [DATA_W-1:0] status_reg = {16'd0, hw_curr_layer, 4'd0,
-                                     hw_done, hw_error, hw_dma_busy, hw_busy};
+    wire [DATA_W-1:0] status_reg = {16'd0, hw_curr_layer, 3'd0, cmdq_busy,
+                                     (hw_done && !cmdq_busy) || cmdq_done,
+                                     hw_error || cmdq_error,
+                                     hw_dma_busy,
+                                     hw_busy || cmdq_busy};
+    wire [DATA_W-1:0] cmdq_status_reg = {cmdq_steps_done, 13'd0,
+                                          cmdq_error, cmdq_done, cmdq_busy};
 
     integer super_j;
 
@@ -541,6 +578,7 @@ module npu_csr #(
             r_padding    <= 32'd0;
             r_pool_cfg   <= 32'd0;
             r_resize_cfg <= 32'd0;
+            r_deconv_cfg <= 32'd0;
             r_concat_cfg <= 32'd0;
             r_tile_cfg   <= 32'd0;
             r_tile_count <= 32'd0;
@@ -618,6 +656,8 @@ module npu_csr #(
             r_super_in_xfer_1  <= 32'd0;
             r_super_in_row_w   <= 32'd0;
             r_super_in_col_w   <= 32'd0;
+            r_cmdq_addr        <= 32'd0;
+            r_cmdq_ctrl        <= 32'd0;
             for (super_j = 0; super_j < 44; super_j = super_j + 1) begin
                 r_super_desc0[super_j] <= 32'd0;
                 r_super_desc1[super_j] <= 32'd0;
@@ -626,9 +666,13 @@ module npu_csr #(
             end
         end else begin
             // ─── Self-clearing control bits (pulse for 1 cycle) ───
-            r_ctrl[0] <= 1'b0;  // START auto-clear
-            r_ctrl[1] <= 1'b0;  // ABORT auto-clear
-            r_ctrl[2] <= 1'b0;  // SOFT_RST auto-clear
+            r_ctrl[0]      <= 1'b0;  // START auto-clear
+            r_ctrl[1]      <= 1'b0;  // ABORT auto-clear
+            r_ctrl[2]      <= 1'b0;  // SOFT_RST auto-clear
+            r_cmdq_ctrl[0] <= 1'b0;  // CMDQ_START auto-clear
+            r_cmdq_ctrl[2] <= 1'b0;  // CMDQ_STATE_RST auto-clear
+            if (cmdq_addr_upd_en)
+                r_cmdq_addr <= cmdq_addr_upd;
             // DONE/ERROR/SOFT_RST releases a completed transaction. A newly
             // accepted START has higher priority if both occur on one edge.
             if (hw_done || hw_error || ctrl_soft_rst)
@@ -642,141 +686,147 @@ module npu_csr #(
             if (irq_done_set)  r_irq_status[0] <= 1'b1;
             if (irq_error_set) r_irq_status[1] <= 1'b1;
             if (irq_dma_set)   r_irq_status[2] <= 1'b1;
+            if (irq_cmdq_set)  r_irq_status[3] <= 1'b1;
 
-            // ─── Wishbone bus handling ───
-            if (valid_access && !wb_ack_o) begin
-                wb_ack_o <= 1'b1;
-
-                if (wb_we_i) begin
-                    // ════════════ WRITE ════════════
-                    casez (addr)
+            // ─── CSR Write Path (1-cycle internal CMDQ OR Wishbone slave) ───
+            if (wr_fire) begin
+                    casez (wr_addr)
                         // Group 0: Control & Status
-                        12'h000: r_ctrl    <= wb_dat_i;  // bits [0:2] self-clear next cycle
-                        12'h008: r_irq_en  <= wb_dat_i;
-                        12'h030: r_layer_count <= wb_dat_i;
-                        12'h00C: r_irq_status <= r_irq_status & ~wb_dat_i; // W1C
+                        12'h000: r_ctrl    <= wr_data;  // bits [0:2] self-clear next cycle
+                        12'h008: r_irq_en  <= wr_data;
+                        12'h030: r_layer_count <= wr_data;
+                        12'h00C: r_irq_status <= r_irq_status & ~wr_data; // W1C
 
                         // Group 1: Layer Parameters
-                        12'h040: r_layer_mode <= wb_dat_i;
-                        12'h044: r_in_dim_hw  <= wb_dat_i;
+                        12'h040: r_layer_mode <= wr_data;
+                        12'h044: r_in_dim_hw  <= wr_data;
                         12'h048: begin
-                            r_in_dim_c   <= wb_dat_i;
+                            r_in_dim_c   <= wr_data;
                             `ifdef NPU_SIM_DEBUG
-                            $display("[CSR_IN_C] write 0x%08x", wb_dat_i);
+                            $display("[CSR_IN_C] write 0x%08x", wr_data);
                             `endif
                         end
-                        12'h04C: r_out_dim_hw <= wb_dat_i;
-                        12'h050: r_out_dim_c  <= wb_dat_i;
-                        12'h054: r_kernel_size<= wb_dat_i;
-                        12'h058: r_stride     <= wb_dat_i;
-                        12'h05C: r_padding    <= wb_dat_i;
-                        12'h060: r_pool_cfg   <= wb_dat_i;
-                        12'h064: r_resize_cfg <= wb_dat_i;
-                        12'h06C: r_concat_cfg <= wb_dat_i;
-                        12'h070: r_tile_cfg   <= wb_dat_i;
-                        12'h074: r_tile_count <= wb_dat_i;
-                        12'h078: r_sram_base  <= wb_dat_i;
-                        12'h07C: r_kernel_eff       <= wb_dat_i;
-                        12'h080: r_kernel_vol       <= wb_dat_i;
-                        12'h084: r_k_depth          <= wb_dat_i;
-                        12'h088: r_in_hw_elems      <= wb_dat_i;
-                        12'h08C: r_in_total_words   <= wb_dat_i;
-                        12'h090: r_tile_tail_hw     <= wb_dat_i;
-                        12'h094: r_tile_vol_00      <= wb_dat_i;
-                        12'h098: r_tile_vol_01      <= wb_dat_i;
-                        12'h09C: r_tile_vol_10      <= wb_dat_i;
-                        12'h0A0: r_tile_vol_11      <= wb_dat_i;
-                        12'h0A4: r_ctrl_load_cfg    <= wb_dat_i;
-                        12'h0A8: r_ctrl_2d_xfer_0   <= wb_dat_i;
-                        12'h0AC: r_ctrl_2d_xfer_1   <= wb_dat_i;
-                        12'h0B0: r_ctrl_in_stride_b <= wb_dat_i;
-                        12'h0B4: r_ctrl_out_stride_b<= wb_dat_i;
-                        12'h0B8: r_ctrl_in_first_y  <= wb_dat_i;
-                        12'h0BC: r_ctrl_in_step_y   <= wb_dat_i;
-                        12'h0C0: r_ctrl_in_first_x  <= wb_dat_i;
-                        12'h0C4: r_ctrl_in_step_x   <= wb_dat_i;
-                        12'h0C8: r_ctrl_out_step_y  <= wb_dat_i;
-                        12'h0CC: r_ctrl_out_step_x  <= wb_dat_i;
-                        12'h0D0: r_ctrl_out_row_w   <= wb_dat_i;
-                        12'h0D4: r_ctrl_out_xfer_0  <= wb_dat_i;
-                        12'h0D8: r_ctrl_out_xfer_1  <= wb_dat_i;
-                        12'h0DC: r_ctrl_last_wgt_w  <= wb_dat_i;
-                        12'h0E0: r_ctrl_gm_xfer     <= wb_dat_i;
-                        12'h0E4: r_pool_recip       <= wb_dat_i;
-                        12'h0E8: r_rsz_scale_h_lo   <= wb_dat_i;
-                        12'h0EC: r_rsz_scale_h_hi   <= wb_dat_i;
-                        12'h0F0: r_rsz_scale_w_lo   <= wb_dat_i;
-                        12'h0F4: r_rsz_scale_w_hi   <= wb_dat_i;
-                        12'h0F8: r_rsz_tstep_h_lo   <= wb_dat_i;
-                        12'h0FC: r_rsz_tstep_h_hi   <= wb_dat_i;
+                        12'h04C: r_out_dim_hw <= wr_data;
+                        12'h050: r_out_dim_c  <= wr_data;
+                        12'h054: r_kernel_size<= wr_data;
+                        12'h058: r_stride     <= wr_data;
+                        12'h05C: r_padding    <= wr_data;
+                        12'h060: r_pool_cfg   <= wr_data;
+                        12'h064: r_resize_cfg <= wr_data;
+                        12'h068: r_deconv_cfg <= wr_data;
+                        12'h06C: r_concat_cfg <= wr_data;
+                        12'h070: r_tile_cfg   <= wr_data;
+                        12'h074: r_tile_count <= wr_data;
+                        12'h078: r_sram_base  <= wr_data;
+                        12'h07C: r_kernel_eff       <= wr_data;
+                        12'h080: r_kernel_vol       <= wr_data;
+                        12'h084: r_k_depth          <= wr_data;
+                        12'h088: r_in_hw_elems      <= wr_data;
+                        12'h08C: r_in_total_words   <= wr_data;
+                        12'h090: r_tile_tail_hw     <= wr_data;
+                        12'h094: r_tile_vol_00      <= wr_data;
+                        12'h098: r_tile_vol_01      <= wr_data;
+                        12'h09C: r_tile_vol_10      <= wr_data;
+                        12'h0A0: r_tile_vol_11      <= wr_data;
+                        12'h0A4: r_ctrl_load_cfg    <= wr_data;
+                        12'h0A8: r_ctrl_2d_xfer_0   <= wr_data;
+                        12'h0AC: r_ctrl_2d_xfer_1   <= wr_data;
+                        12'h0B0: r_ctrl_in_stride_b <= wr_data;
+                        12'h0B4: r_ctrl_out_stride_b<= wr_data;
+                        12'h0B8: r_ctrl_in_first_y  <= wr_data;
+                        12'h0BC: r_ctrl_in_step_y   <= wr_data;
+                        12'h0C0: r_ctrl_in_first_x  <= wr_data;
+                        12'h0C4: r_ctrl_in_step_x   <= wr_data;
+                        12'h0C8: r_ctrl_out_step_y  <= wr_data;
+                        12'h0CC: r_ctrl_out_step_x  <= wr_data;
+                        12'h0D0: r_ctrl_out_row_w   <= wr_data;
+                        12'h0D4: r_ctrl_out_xfer_0  <= wr_data;
+                        12'h0D8: r_ctrl_out_xfer_1  <= wr_data;
+                        12'h0DC: r_ctrl_last_wgt_w  <= wr_data;
+                        12'h0E0: r_ctrl_gm_xfer     <= wr_data;
+                        12'h0E4: r_pool_recip       <= wr_data;
+                        12'h0E8: r_rsz_scale_h_lo   <= wr_data;
+                        12'h0EC: r_rsz_scale_h_hi   <= wr_data;
+                        12'h0F0: r_rsz_scale_w_lo   <= wr_data;
+                        12'h0F4: r_rsz_scale_w_hi   <= wr_data;
+                        12'h0F8: r_rsz_tstep_h_lo   <= wr_data;
+                        12'h0FC: r_rsz_tstep_h_hi   <= wr_data;
 
                         // Group 2: DMA Configuration
-                        12'h100: r_dma_in_addr   <= wb_dat_i;
-                        12'h104: r_dma_out_addr  <= wb_dat_i;
-                        12'h108: r_dma_wgt_addr  <= wb_dat_i;
-                        12'h10C: r_dma_param_addr<= wb_dat_i; // dual-map w/ 0x184
+                        12'h100: r_dma_in_addr   <= wr_data;
+                        12'h104: r_dma_out_addr  <= wr_data;
+                        12'h108: r_dma_wgt_addr  <= wr_data;
+                        12'h10C: r_dma_param_addr<= wr_data; // dual-map w/ 0x184
                         12'h110: begin
-                            r_dma_in_stride <= wb_dat_i;
+                            r_dma_in_stride <= wr_data;
                             `ifdef NPU_SIM_DEBUG
-                            $display("[CSR_IN_STRIDE] write 0x%08x", wb_dat_i);
+                            $display("[CSR_IN_STRIDE] write 0x%08x", wr_data);
                             `endif
                         end
-                        12'h114: r_dma_out_stride<= wb_dat_i;
-                        12'h118: r_dma_ctrl      <= wb_dat_i;
-                        12'h120: r_dma_add_b_addr<= wb_dat_i; // dual-map w/ 0x198
-                        12'h124: r_dma_add_param <= wb_dat_i; // dual-map w/ 0x194
-                        12'h128: r_dma_in_size   <= wb_dat_i;
-                        12'h12C: r_dma_wgt_size  <= wb_dat_i;
-                        12'h130: r_dma_out_size  <= wb_dat_i;
-                        12'h134: r_dma_tile_in_size <= wb_dat_i;
-                        12'h138: r_dma_tile_out_size<= wb_dat_i;
-                        12'h140: r_dma_store_mode   <= wb_dat_i;
-                        12'h144: r_dma_row_cfg      <= wb_dat_i;
-                        12'h148: r_dma_wgt_per_oc   <= wb_dat_i;
-                        12'h14C: r_wgt_layout       <= wb_dat_i;
-                        12'h150: r_next_param_addr  <= wb_dat_i;
-                        12'h154: r_next_param_cfg   <= wb_dat_i;
-                        12'h158: r_param_bank_ctrl  <= wb_dat_i;
-                        12'h160: if (!r_super_frozen) r_super_ctrl <= wb_dat_i;
-                        12'h13C: r_tile_in_hw       <= wb_dat_i;
-                        12'h168: r_rsz_tstep_w_lo   <= wb_dat_i;
-                        12'h16C: r_rsz_tstep_w_hi   <= wb_dat_i;
-                        12'h170: r_rsz_cstep_h_lo   <= wb_dat_i;
-                        12'h174: r_rsz_cstep_h_hi   <= wb_dat_i;
-                        12'h178: r_rsz_cstep_w_lo   <= wb_dat_i;
-                        12'h17C: r_rsz_cstep_w_hi   <= wb_dat_i;
-                        12'h1D4: r_super_in_xfer_0  <= wb_dat_i;
-                        12'h1D8: r_super_in_xfer_1  <= wb_dat_i;
-                        12'h1DC: r_super_in_row_w   <= wb_dat_i;
-                        12'h1E0: r_super_in_col_w   <= wb_dat_i;
+                        12'h114: r_dma_out_stride<= wr_data;
+                        12'h118: r_dma_ctrl      <= wr_data;
+                        12'h120: r_dma_add_b_addr<= wr_data; // dual-map w/ 0x198
+                        12'h124: r_dma_add_param <= wr_data; // dual-map w/ 0x194
+                        12'h128: r_dma_in_size   <= wr_data;
+                        12'h12C: r_dma_wgt_size  <= wr_data;
+                        12'h130: r_dma_out_size  <= wr_data;
+                        12'h134: r_dma_tile_in_size <= wr_data;
+                        12'h138: r_dma_tile_out_size<= wr_data;
+                        12'h140: r_dma_store_mode   <= wr_data;
+                        12'h144: r_dma_row_cfg      <= wr_data;
+                        12'h148: r_dma_wgt_per_oc   <= wr_data;
+                        12'h14C: r_wgt_layout       <= wr_data;
+                        12'h150: r_next_param_addr  <= wr_data;
+                        12'h154: r_next_param_cfg   <= wr_data;
+                        12'h158: r_param_bank_ctrl  <= wr_data;
+                        12'h160: if (!r_super_frozen) r_super_ctrl <= wr_data;
+                        12'h13C: r_tile_in_hw       <= wr_data;
+                        12'h168: r_rsz_tstep_w_lo   <= wr_data;
+                        12'h16C: r_rsz_tstep_w_hi   <= wr_data;
+                        12'h170: r_rsz_cstep_h_lo   <= wr_data;
+                        12'h174: r_rsz_cstep_h_hi   <= wr_data;
+                        12'h178: r_rsz_cstep_w_lo   <= wr_data;
+                        12'h17C: r_rsz_cstep_w_hi   <= wr_data;
+                        12'h1D4: r_super_in_xfer_0  <= wr_data;
+                        12'h1D8: r_super_in_xfer_1  <= wr_data;
+                        12'h1DC: r_super_in_row_w   <= wr_data;
+                        12'h1E0: r_super_in_col_w   <= wr_data;
+                        12'h1E4: if (!cmdq_csr_we) r_cmdq_addr <= wr_data;
+                        12'h1E8: if (!cmdq_csr_we) r_cmdq_ctrl <= wr_data;
 
                         // Group 3: Post-Processing Configuration
-                        12'h180: r_post_ctrl        <= wb_dat_i;
-                        12'h184: r_dma_param_addr   <= wb_dat_i; // dual-map
-                        12'h188: r_post_param_count <= wb_dat_i;
-                        12'h18C: r_post_clamp       <= wb_dat_i;
-                        12'h190: r_post_act_cfg     <= wb_dat_i;
-                        12'h194: r_dma_add_param    <= wb_dat_i; // dual-map
-                        12'h198: r_dma_add_b_addr   <= wb_dat_i; // dual-map
-                        12'h19C: r_post_add_stride  <= wb_dat_i;
+                        12'h180: r_post_ctrl        <= wr_data;
+                        12'h184: r_dma_param_addr   <= wr_data; // dual-map
+                        12'h188: r_post_param_count <= wr_data;
+                        12'h18C: r_post_clamp       <= wr_data;
+                        12'h190: r_post_act_cfg     <= wr_data;
+                        12'h194: r_dma_add_param    <= wr_data; // dual-map
+                        12'h198: r_dma_add_b_addr   <= wr_data; // dual-map
+                        12'h19C: r_post_add_stride  <= wr_data;
 
                         // Super descriptor window (slots 0..2 always writable;
                         // slot 3 writable when bit 3 enables residual Add).
                         12'b0100_????_????:
                             if (!r_super_frozen
                                 && (r_super_ctrl[3] || r_super_ctrl[9:8] < 2'd3)
-                                && addr[7:2] < 6'd44) begin
+                                && wr_addr[7:2] < 6'd44) begin
                                 case (r_super_ctrl[9:8])
-                                    2'd0: r_super_desc0[addr[7:2]] <= wb_dat_i;
-                                    2'd1: r_super_desc1[addr[7:2]] <= wb_dat_i;
-                                    2'd2: r_super_desc2[addr[7:2]] <= wb_dat_i;
-                                    2'd3: r_super_desc3[addr[7:2]] <= wb_dat_i;
+                                    2'd0: r_super_desc0[wr_addr[7:2]] <= wr_data;
+                                    2'd1: r_super_desc1[wr_addr[7:2]] <= wr_data;
+                                    2'd2: r_super_desc2[wr_addr[7:2]] <= wr_data;
+                                    2'd3: r_super_desc3[wr_addr[7:2]] <= wr_data;
                                 endcase
                             end
 
                         default: ; // ignore writes to RO/reserved
                     endcase
-                end else begin
+            end
+
+            // ─── Wishbone bus ACK & READ handling ───
+            if (wb_req_ready) begin
+                wb_ack_o <= 1'b1;
+
+                if (!wb_we_i) begin
                     // ════════════ READ ════════════
                     casez (addr)
                         // Group 0: Control & Status
@@ -827,6 +877,7 @@ module npu_csr #(
                         12'h05C: wb_dat_o <= r_padding;
                         12'h060: wb_dat_o <= r_pool_cfg;
                         12'h064: wb_dat_o <= r_resize_cfg;
+                        12'h068: wb_dat_o <= r_deconv_cfg;
                         12'h06C: wb_dat_o <= r_concat_cfg;
                         12'h070: wb_dat_o <= r_tile_cfg;
                         12'h074: wb_dat_o <= r_tile_count;
@@ -906,6 +957,9 @@ module npu_csr #(
                         12'h1D8: wb_dat_o <= r_super_in_xfer_1;
                         12'h1DC: wb_dat_o <= r_super_in_row_w;
                         12'h1E0: wb_dat_o <= r_super_in_col_w;
+                        12'h1E4: wb_dat_o <= r_cmdq_addr;
+                        12'h1E8: wb_dat_o <= {30'd0, r_cmdq_ctrl[1], 1'b0};
+                        12'h1EC: wb_dat_o <= cmdq_status_reg;
 
                         // Group 3: Post-Processing Configuration
                         12'h180: wb_dat_o <= r_post_ctrl;

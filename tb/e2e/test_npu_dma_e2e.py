@@ -2309,7 +2309,7 @@ async def program_deconv_layer(wb, meta, data):
 
 # FIXED (2026-08-18): deconv bit-rot root cause was stale conv_fh/fw/ch in
 # S_SPATIAL_SETUP precompute (spatial_setup_blk reassigns them later, NBA).
-@cocotb.test(skip=True)
+@cocotb.test()
 async def test_deconv_2x2_stride2(dut):
     """Deconv 2x2 stride-2: 3x3x4 -> 6x6x4, INT8."""
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
@@ -2356,7 +2356,7 @@ async def test_deconv_2x2_stride2(dut):
 
 # FIXED (2026-08-18): deconv bit-rot root cause was stale conv_fh/fw/ch in
 # S_SPATIAL_SETUP precompute (spatial_setup_blk reassigns them later, NBA).
-@cocotb.test(skip=True)
+@cocotb.test()
 async def test_deconv_3x3_stride2(dut):
     """Deconv 3x3 stride-2 with padding: 4x4x4 -> 7x7x4, INT8."""
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
@@ -2403,7 +2403,7 @@ async def test_deconv_3x3_stride2(dut):
 
 # FIXED (2026-08-18): deconv bit-rot root cause was stale conv_fh/fw/ch in
 # S_SPATIAL_SETUP precompute (spatial_setup_blk reassigns them later, NBA).
-@cocotb.test(skip=True)
+@cocotb.test()
 async def test_deconv_int16(dut):
     """Deconv 2x2 stride-2: 3x3x4 -> 6x6x4, INT16."""
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
@@ -2450,7 +2450,7 @@ async def test_deconv_int16(dut):
 
 # FIXED (2026-08-18): deconv bit-rot root cause was stale conv_fh/fw/ch in
 # S_SPATIAL_SETUP precompute (spatial_setup_blk reassigns them later, NBA).
-@cocotb.test(skip=True)
+@cocotb.test()
 async def test_deconv_multichannel(dut):
     """Deconv multichannel, including tails sharing a 32-bit output word."""
     cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
@@ -3855,4 +3855,285 @@ async def test_e2e_elastic_act_pool_splits(dut):
         f"1:4 (16K/64K) Conv1x1 mismatch: diff words={int(np.sum(got2_w != exp2_w))}"
 
     dut._log.info("[ELASTIC POOL E2E] PASSED — both 64K:16K and 16K:64K untiled 56KB Conv layers bit-exact!")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Test: Quantized Elementwise Mul (op_type=8) — Full Tensor & SE Broadcast
+# ═══════════════════════════════════════════════════════════════════════
+
+
+@cocotb.test()
+async def test_eltwise_mul_vec_and_bcast(dut):
+    """OP_MUL (op_type=8): full-tensor [H,W,C]*[H,W,C] & SE broadcast [H,W,C]*[1,1,C]."""
+    from gen_dma_e2e_golden import ref_postproc, pack_i8_to_words
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset(dut)
+
+    wb = WbSlave(dut, dut.clk)
+    mem = WbMasterMem(dut, dut.clk)
+    cocotb.start_soon(mem.run())
+
+    rng = np.random.default_rng(20261203)
+
+    # Case 1: Full-tensor [4, 4, 32] * [4, 4, 32] (wide 16-lane vector path + asymmetric ZPs)
+    h, w, c = 4, 4, 32
+    a = rng.integers(-100, 100, size=(h, w, c), dtype=np.int8)
+    b = rng.integers(-100, 100, size=(h, w, c), dtype=np.int8)
+    zp_a, zp_b, out_zp = -12, 7, -5
+    mult_m, shift_s = 19235, 20
+    acc1 = (a.astype(np.int64) - zp_a) * (b.astype(np.int64) - zp_b)
+    exp1 = ref_postproc(
+        acc1,
+        np.full(c, mult_m, dtype=np.uint16),
+        np.full(c, shift_s, dtype=np.uint8),
+        np.zeros(c, dtype=np.int64),
+        np.full(c, out_zp, dtype=np.int16),
+        relu6=False, clamp_min=-128, clamp_max=127,
+    )
+    in_a_w = pack_i8_to_words(a)
+    in_b_w = pack_i8_to_words(b)
+    exp1_w = pack_i8_to_words(exp1)
+    p1_w = np.array([
+        (0 << 16) | (zp_a & 0xFFFF),
+        (zp_b & 0xFFFF),
+        ((shift_s & 0x3F) << 16) | (mult_m & 0x7FFF),
+        (out_zp & 0xFFFF),
+    ], dtype=np.uint32)
+
+    mem.populate(0x3100_0000, in_a_w)
+    mem.populate(0x3101_0000, in_b_w)
+    mem.populate(0x3102_0000, p1_w)
+
+    await wb.write(0x040, 8)  # OP_MUL, INT8
+    await wb.write(0x044, (h << 16) | w)
+    await wb.write(0x048, c)
+    await wb.write(0x04C, (h << 16) | w)
+    await wb.write(0x050, c)
+    await wb.write(0x070, 0)
+    await wb.write(0x074, 0x0001_0001)
+    await wb.write(0x078, (len(in_a_w) << 16) | 0)  # Branch B offset in IFM
+    await wb.write(0x100, 0x3100_0000)
+    await wb.write(0x120, 0x3101_0000)
+    await wb.write(0x104, 0x3103_0000)
+    await wb.write(0x10C, 0x3102_0000)
+    await wb.write(0x128, len(in_a_w) * 4)
+    await wb.write(0x12C, 0)  # wgt_size=0 -> dual-input tensor mode
+    await wb.write(0x130, len(exp1_w) * 4)
+    await wb.write(0x180, 0x20)  # MODE_CONV_REQ + zp_en
+    await wb.write(0x188, 4)
+    await wb.write(0x18C, 127)
+    await wb.write(0x118, 0)
+    ok1 = await run_layer_and_wait(wb, dut, timeout=200000)
+    assert ok1, "Full-tensor OP_MUL failed to complete"
+    got1_w = np.array([mem.mem.get(0x3103_0000 + 4 * i, 0) for i in range(len(exp1_w))], dtype=np.uint32)
+    assert np.array_equal(got1_w, exp1_w), \
+        f"Full-tensor OP_MUL mismatch: diff={int(np.sum(got1_w != exp1_w))}/{len(exp1_w)}"
+
+    # Case 2: SE-Block channel broadcast [5, 5, 24] * [1, 1, 24] (dual-SRAM vector path)
+    # and Case 3: non-word-aligned [4, 4, 3] * [1, 1, 3] (scalar broadcast path)
+    for idx_case, (hb, wb_dim, cb) in enumerate([(5, 5, 24), (4, 4, 3)], start=2):
+        ab = rng.integers(-120, 120, size=(hb, wb_dim, cb), dtype=np.int8)
+        bb = rng.integers(0, 127, size=(1, 1, cb), dtype=np.int8)
+        zpa, zpb, ozp = 3, 0, -2
+        mm, ss = 16384, 21
+        accb = (ab.astype(np.int64) - zpa) * (bb.astype(np.int64) - zpb)
+        expb = ref_postproc(
+            accb,
+            np.full(cb, mm, dtype=np.uint16),
+            np.full(cb, ss, dtype=np.uint8),
+            np.zeros(cb, dtype=np.int64),
+            np.full(cb, ozp, dtype=np.int16),
+            relu6=False, clamp_min=-128, clamp_max=127,
+        )
+        in_ab_w = pack_i8_to_words(ab)
+        wgt_bb_w = pack_i8_to_words(bb)
+        expb_w = pack_i8_to_words(expb)
+        pb_w = np.array([
+            (1 << 16) | (zpa & 0xFFFF),  # bit16=1 -> channel broadcast from WGT SRAM
+            (zpb & 0xFFFF),
+            ((ss & 0x3F) << 16) | (mm & 0x7FFF),
+            (ozp & 0xFFFF),
+        ], dtype=np.uint32)
+
+        base_ddr = 0x3110_0000 + idx_case * 0x0010_0000
+        mem.populate(base_ddr + 0x0000, in_ab_w)
+        mem.populate(base_ddr + 0x1000, wgt_bb_w)
+        mem.populate(base_ddr + 0x2000, pb_w)
+
+        await wb.write(0x000, 0x4)
+        await wb.write(0x00C, 0xF)
+        await wb.write(0x040, 8)
+        await wb.write(0x044, (hb << 16) | wb_dim)
+        await wb.write(0x048, cb)
+        await wb.write(0x04C, (hb << 16) | wb_dim)
+        await wb.write(0x050, cb)
+        await wb.write(0x070, 0)
+        await wb.write(0x074, 0x0001_0001)
+        await wb.write(0x078, 0)
+        await wb.write(0x100, base_ddr + 0x0000)
+        await wb.write(0x108, base_ddr + 0x1000)
+        await wb.write(0x10C, base_ddr + 0x2000)
+        await wb.write(0x104, base_ddr + 0x3000)
+        await wb.write(0x128, len(in_ab_w) * 4)
+        await wb.write(0x12C, len(wgt_bb_w) * 4)
+        await wb.write(0x130, len(expb_w) * 4)
+        await wb.write(0x180, 0x20)
+        await wb.write(0x188, 4)
+        await wb.write(0x18C, 127)
+        await wb.write(0x118, 0)
+        okb = await run_layer_and_wait(wb, dut, timeout=200000)
+        assert okb, f"Broadcast OP_MUL case {idx_case} (c={cb}) failed to complete"
+        gotb_w = np.array([mem.mem.get(base_ddr + 0x3000 + 4 * i, 0) for i in range(len(expb_w))], dtype=np.uint32)
+        assert np.array_equal(gotb_w, expb_w), \
+            f"Broadcast OP_MUL case {idx_case} (c={cb}) mismatch: diff={int(np.sum(gotb_w != expb_w))}/{len(expb_w)}"
+
+    dut._log.info("[OP_MUL E2E] PASSED — full-tensor & SE broadcast (vector + scalar) bit-exact!")
+
+
+# ═══════════════════════════════════════════════════════════════════════
+# Test: Hardware Autonomous Command Queue (npu_cmdq) — 2-Layer Chain & Step Mode
+# ═══════════════════════════════════════════════════════════════════════
+
+
+@cocotb.test()
+async def test_cmdq_autonomous_chain(dut):
+    """Autonomous 2-layer Conv1x1 -> SE-Broadcast Mul chain via npu_cmdq (full & step)."""
+    from gen_dma_e2e_golden import (
+        ref_postproc, pack_i8_to_words, pack_conv_weights_i8,
+        pack_params_for_sram, K_MAJOR,
+    )
+    from utils.wishbone import compute_offline_geometry
+
+    cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+    await reset(dut)
+
+    wb = WbSlave(dut, dut.clk)
+    mem = WbMasterMem(dut, dut.clk)
+    cocotb.start_soon(mem.run())
+
+    rng = np.random.default_rng(20261204)
+    h, w, ic, oc = 4, 4, 16, 16
+    act0 = rng.integers(-60, 60, size=(h, w, ic), dtype=np.int8)
+    wgt0 = rng.integers(-30, 30, size=(oc, 1, 1, ic), dtype=np.int8)
+    acc0 = np.einsum("hwc,ojkc->hwo", act0.astype(np.int64), wgt0.astype(np.int64))
+    m0 = np.full(oc, 16384, dtype=np.uint16)
+    s0 = np.full(oc, 18, dtype=np.uint8)
+    b0 = np.zeros(oc, dtype=np.int64)
+    z0 = np.zeros(oc, dtype=np.int16)
+    mid_act = ref_postproc(acc0, m0, s0, b0, z0, relu6=False, clamp_min=-128, clamp_max=127)
+
+    se_scale = rng.integers(10, 120, size=(1, 1, oc), dtype=np.int8)
+    acc1 = mid_act.astype(np.int64) * se_scale.astype(np.int64)
+    exp_out = ref_postproc(
+        acc1,
+        np.full(oc, 16384, dtype=np.uint16),
+        np.full(oc, 20, dtype=np.uint8),
+        np.zeros(oc, dtype=np.int64),
+        np.zeros(oc, dtype=np.int16),
+        relu6=False, clamp_min=-128, clamp_max=127,
+    )
+
+    in0_w = pack_i8_to_words(act0)
+    wgt0_w = pack_conv_weights_i8(wgt0, oc, ic, K_MAJOR)
+    prm0_w = pack_params_for_sram(m0, s0, b0, z0, oc)
+    mid_exp_w = pack_i8_to_words(mid_act)
+    wgt1_w = pack_i8_to_words(se_scale)
+    prm1_w = np.array([(1 << 16), 0, (20 << 16) | 16384, 0], dtype=np.uint32)
+    exp_out_w = pack_i8_to_words(exp_out)
+
+    mem.populate(0x3200_0000, in0_w)
+    mem.populate(0x3201_0000, wgt0_w)
+    mem.populate(0x3202_0000, prm0_w)
+    mem.populate(0x3203_0000, wgt1_w)
+    mem.populate(0x3204_0000, prm1_w)
+
+    g0 = compute_offline_geometry(0, 0, h, w, ic, h, w, oc, kh=1, kw=1, sh=1, sw=1)
+    g1 = compute_offline_geometry(8, 0, h, w, oc, h, w, oc, kh=1, kw=1, sh=1, sw=1)
+
+    def build_layer_cmds(csrs, flags):
+        out_words = [len(csrs) | flags]
+        for addr, val in csrs:
+            out_words.extend([addr, int(val) & 0xFFFF_FFFF])
+        return out_words
+
+    l0_csrs = [
+        (0x040, 0), (0x044, (h << 16) | w), (0x048, ic),
+        (0x04C, (h << 16) | w), (0x050, oc),
+        (0x054, 0x0101), (0x058, 0x0101), (0x05C, 0),
+        (0x070, 0), (0x074, 0x0001_0001), (0x078, 0),
+        (0x100, 0x3200_0000), (0x104, 0x3205_0000),
+        (0x108, 0x3201_0000), (0x10C, 0x3202_0000),
+        (0x118, 0), (0x128, len(in0_w) * 4),
+        (0x12C, len(wgt0_w) * 4), (0x130, len(mid_exp_w) * 4),
+        (0x148, 0), (0x14C, 1),
+        (0x154, 0x8000_0004), (0x150, 0x3204_0000),  # Prefetch L1 params!
+        (0x180, 0x00), (0x188, oc), (0x18C, 127),
+    ] + sorted(g0.items())
+
+    l1_csrs = [
+        (0x040, 8), (0x044, (h << 16) | w), (0x048, oc),
+        (0x04C, (h << 16) | w), (0x050, oc),
+        (0x070, 0), (0x074, 0x0001_0001), (0x078, 0),
+        (0x100, 0x3205_0000), (0x104, 0x3206_0000),
+        (0x108, 0x3203_0000), (0x10C, 0x3204_0000),
+        (0x118, 0), (0x128, len(mid_exp_w) * 4),
+        (0x12C, len(wgt1_w) * 4), (0x130, len(exp_out_w) * 4),
+        (0x154, 0),
+        (0x180, 0x00), (0x188, 4), (0x18C, 127),
+    ] + sorted(g1.items())
+
+    # Flags: FLG_DYNAMIC_PBC=(1<<17), FLG_HAS_NEXT_PARAM=(1<<18), FLG_LOGICAL_END=(1<<20)
+    cmd_stream = (
+        build_layer_cmds(l0_csrs, (1 << 17) | (1 << 18) | (1 << 20))
+        + build_layer_cmds(l1_csrs, (1 << 17) | (1 << 20))
+        + [0xFFFF_FFFF]
+    )
+    mem.populate(0x3210_0000, np.array(cmd_stream, dtype=np.uint32))
+
+    # 1) Full autonomous run (0 CPU CSR writes between Layer 0 and Layer 1!)
+    await wb.write(0x008, 0x08)          # Enable IRQ_CMDQ_DONE
+    await wb.write(0x00C, 0x0F)          # Clear IRQs
+    await wb.write(0x1E8, 0x04)          # CMDQ_STATE_RST
+    await wb.write(0x1E4, 0x3210_0000)   # CMDQ_ADDR
+    await wb.write(0x1E8, 0x01)          # CMDQ_START (autonomous)
+
+    for _ in range(50000):
+        await RisingEdge(dut.clk)
+        if int(dut.irq_o.value) == 1:
+            break
+    st_cmdq = await wb.read(0x1EC)
+    assert (st_cmdq & 0x7) == 0x2, f"Expected CMDQ_DONE=1, got 0x{st_cmdq:08X}"
+    assert ((st_cmdq >> 16) & 0xFFFF) == 2, f"Expected 2 steps done, got {st_cmdq >> 16}"
+
+    got_auto = np.array([mem.mem.get(0x3206_0000 + 4 * i, 0) for i in range(len(exp_out_w))], dtype=np.uint32)
+    assert np.array_equal(got_auto, exp_out_w), "Autonomous CMDQ output mismatch!"
+
+    # 2) Step-by-step CMDQ_STEP_EN run (pauses after Layer 0 so CPU can inspect mid tensor!)
+    for i in range(len(mid_exp_w)):
+        mem.mem[0x3205_0000 + 4 * i] = 0
+    for i in range(len(exp_out_w)):
+        mem.mem[0x3206_0000 + 4 * i] = 0
+
+    await wb.write(0x00C, 0x0F)
+    await wb.write(0x1E8, 0x04)          # CMDQ_STATE_RST
+    await wb.write(0x1E4, 0x3210_0000)
+    await wb.write(0x1E8, 0x03)          # CMDQ_START | CMDQ_STEP_EN (step 1)
+    for _ in range(30000):
+        await RisingEdge(dut.clk)
+        if (await wb.read(0x1EC) & 0x7) == 0x2:
+            break
+    got_mid = np.array([mem.mem.get(0x3205_0000 + 4 * i, 0) for i in range(len(mid_exp_w))], dtype=np.uint32)
+    assert np.array_equal(got_mid, mid_exp_w), "CMDQ step 0 mid tensor mismatch!"
+
+    await wb.write(0x00C, 0x0F)
+    await wb.write(0x1E8, 0x03)          # Resume from updated CMDQ_ADDR for step 2
+    for _ in range(30000):
+        await RisingEdge(dut.clk)
+        if (await wb.read(0x1EC) & 0x7) == 0x2:
+            break
+    got_step = np.array([mem.mem.get(0x3206_0000 + 4 * i, 0) for i in range(len(exp_out_w))], dtype=np.uint32)
+    assert np.array_equal(got_step, exp_out_w), "CMDQ step 1 final tensor mismatch!"
+
+    dut._log.info("[CMDQ E2E] PASSED — autonomous & step-mode 2-layer chain + param prefetch bit-exact!")
+
 

@@ -68,6 +68,7 @@ async def init_dut(dut):
     dut.sram_rdata.value = 0
     dut.sram_rdata_wide.value = 0
     dut.sram_wide_wait.value = 0
+    dut.la_ready_i.value = 0
 
     # Reset
     for _ in range(5):

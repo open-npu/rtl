@@ -271,8 +271,10 @@ module npu_ctrl #(
     wire [1:0] super_last_slot = ctrl_super_has_add ? 2'd3 : 2'd2;
 
     // Per-channel param size: 4 words (16 bytes) per channel
-    wire [15:0] param_words = (cfg_layer_mode[3:0] == 4'd4 || cfg_layer_mode[3:0] == 4'd7)
-                              ? cfg_param_count        // Add/Concat: direct word count
+    wire [15:0] param_words = (cfg_layer_mode[3:0] == 4'd4
+                               || cfg_layer_mode[3:0] == 4'd7
+                               || cfg_layer_mode[3:0] == 4'd8)
+                              ? cfg_param_count        // Add/Concat/Mul: direct word count
                               : cfg_param_count * 4;  // Conv2D: 4 words per channel
 
     // Param SRAM capacity = PARAM_DEPTH = SPAD_KB*16 words. Params are read
@@ -311,7 +313,8 @@ module npu_ctrl #(
     wire [31:0] wgt_words = cfg_dma_wgt_size >> 2;
     wire        wgt_k_slice = cfg_wgt_layout && cfg_dma_wgt_per_oc[31]
                             && (cfg_layer_mode[3:0] == 4'd0
-                                || cfg_layer_mode[3:0] == 4'd2);
+                                || cfg_layer_mode[3:0] == 4'd2
+                                || cfg_layer_mode[3:0] == 4'd6);
     wire        wgt_half_cap = cfg_dma_wgt_per_oc[30] && !cfg_dma_wgt_per_oc[31];
     wire [31:0] wgt_group_stride = wgt_k_slice
                                  ? {1'b0, cfg_dma_wgt_per_oc[30:0]}
@@ -462,6 +465,8 @@ module npu_ctrl #(
     wire skip_store    = (fuse_start | fuse_mid) & (cfg_tile_h == 16'd0);
     wire is_add_op     = (cfg_layer_mode[3:0] == 4'd4);
     wire is_concat_op  = (cfg_layer_mode[3:0] == 4'd7);
+    wire is_mul_op     = (cfg_layer_mode[3:0] == 4'd8);
+    wire is_dual_in    = is_add_op || (is_mul_op && (cfg_dma_wgt_size == 32'd0));
 
     // ─── DW / Global-Pool slice-streaming detect ───
     localparam integer ASZ_SH = $clog2(`ARRAY_SIZE);
@@ -496,7 +501,8 @@ module npu_ctrl #(
                                 : ((cfg_dma_wgt_per_oc != 0)
                                    ? ((cfg_wgt_layout
                                        && (cfg_layer_mode[3:0] == 4'd0
-                                           || cfg_layer_mode[3:0] == 4'd2))
+                                           || cfg_layer_mode[3:0] == 4'd2
+                                           || cfg_layer_mode[3:0] == 4'd6))
                                       ? shared_dense_wgt_words
                                       : wgt_group_stride)
                                    : wgt_words);
@@ -505,6 +511,7 @@ module npu_ctrl #(
     wire        row_param_grp = cfg_wgt_layout && !dw_stream
                              && ((cfg_layer_mode[3:0] == 4'd0)
                                  || (cfg_layer_mode[3:0] == 4'd2)
+                                 || (cfg_layer_mode[3:0] == 4'd6)
                                  || ((cfg_layer_mode[3:0] == 4'd1)
                                      && (dw_k_elems != 32'd0)));
     wire [15:0] param_grp_words = row_param_grp
@@ -526,25 +533,29 @@ module npu_ctrl #(
     wire [31:0] active_output_words = (cfg_tile_h != 0)
                                     ? output_tile_words
                                     : (cfg_dma_out_size >> 2);
-    wire [31:0] output_sram_base = is_add_op ? 32'd0
+    wire [31:0] output_sram_base = is_dual_in ? 32'd0
                                  : slice_stream ? `DW_STREAM_OUT_BASE
                                  : {16'd0, cfg_out_base};
-    // Dense conv and FC run on the 64-lane row and need a K-major group.
-    // Conv still requires one spatial tap to fit an
-    // activation strip (in_c <= 1024). FC may be longer: the row slices it.
-    // Deconv had no other engine.
-    wire        conv_on_row = cfg_wgt_layout
-                           && (cfg_layer_mode[3:0] == 4'd0)
-                           && ({16'd0, cfg_in_c} <= 16'd1024)
-                           && (row_dense_grp != 7'd0)
-                           && (kd_elems32 != 32'd0);
-    wire        fc_on_row   = cfg_wgt_layout
-                           && (cfg_layer_mode[3:0] == 4'd2)
-                           && (row_dense_grp != 7'd0)
-                           && (kd_elems32 != 32'd0);
-    wire        no_engine   = (cfg_layer_mode[3:0] == 4'd6)
-                           || ((cfg_layer_mode[3:0] == 4'd2) && !fc_on_row)
-                           || ((cfg_layer_mode[3:0] == 4'd0) && !conv_on_row);
+    // Dense conv, deconv, and FC run on the 64-lane row and need a K-major group.
+    // Conv/Deconv require one spatial tap to fit an activation strip (in_c <= 1024).
+    // FC may be longer: the row slices it.
+    wire        conv_on_row   = cfg_wgt_layout
+                             && (cfg_layer_mode[3:0] == 4'd0)
+                             && ({16'd0, cfg_in_c} <= 16'd1024)
+                             && (row_dense_grp != 7'd0)
+                             && (kd_elems32 != 32'd0);
+    wire        deconv_on_row = cfg_wgt_layout
+                             && (cfg_layer_mode[3:0] == 4'd6)
+                             && ({16'd0, cfg_in_c} <= 16'd1024)
+                             && (row_dense_grp != 7'd0)
+                             && (kd_elems32 != 32'd0);
+    wire        fc_on_row     = cfg_wgt_layout
+                             && (cfg_layer_mode[3:0] == 4'd2)
+                             && (row_dense_grp != 7'd0)
+                             && (kd_elems32 != 32'd0);
+    wire        no_engine     = ((cfg_layer_mode[3:0] == 4'd6) && !deconv_on_row)
+                             || ((cfg_layer_mode[3:0] == 4'd2) && !fc_on_row)
+                             || ((cfg_layer_mode[3:0] == 4'd0) && !conv_on_row);
     // Guard helpers (evaluated at S_IDLE, see E4-E7 below)
     wire [31:0] kd_elems32  = dense_k_elems;
     wire [31:0] pool_cnt32  = in_hw_elems;
@@ -579,7 +590,7 @@ module npu_ctrl #(
     wire [31:0] add_b_words = is_concat_op ? {16'd0, concat_b_xfer_words}
                                            : {16'd0, tile_in_words};
     wire [31:0] ifm_need_words = active_input_words
-                               + ((is_add_op
+                               + ((is_dual_in
                                    || (is_concat_op && cfg_dma_add_b_addr != 0))
                                   ? add_b_words : 32'd0);
 
@@ -894,14 +905,24 @@ module npu_ctrl #(
     wire dense_wgt_pp_en = (cfg_dma_wgt_per_oc != 32'd0)
                         && !wgt_k_slice && !slice_stream && param_pp_ok
                         && cfg_wgt_layout
-                        && ((cfg_layer_mode[3:0] == 4'd0) || (cfg_layer_mode[3:0] == 4'd2))
+                        && ((cfg_layer_mode[3:0] == 4'd0)
+                            || (cfg_layer_mode[3:0] == 4'd2)
+                            || (cfg_layer_mode[3:0] == 4'd6))
                         && (cfg_wgt_sram_base == 32'd0)
                         && (wgt_group_stride != 32'd0)
                         && (wgt_group_stride <= {16'd0, eff_wgt_half})
                         && ({9'd0, row_ctrl_group} < cfg_out_c)
                         && (st_dma_en || !per_tile_store_en);
     wire wgt_pp_en  = dense_wgt_pp_en | ks_pp_en;
-    assign param_pp_en = wgt_pp_en && param_needs_reload;
+    wire param_only_pp_en = (cfg_dma_wgt_per_oc == 32'd0)
+                         && param_needs_reload
+                         && row_param_grp
+                         && !slice_stream
+                         && param_pp_ok
+                         && !group_major_en
+                         && ({9'd0, row_ctrl_group} < cfg_out_c)
+                         && (st_dma_en || !per_tile_store_en);
+    assign param_pp_en = (wgt_pp_en && param_needs_reload) || param_only_pp_en;
 
     wire bg_prefetch_en = db_en && per_tile_store_en && !skip_act_load
                        && !slice_stream && !is_concat_op
@@ -912,8 +933,12 @@ module npu_ctrl #(
                                         : cfg_wgt_sram_base[15:0];
     wire        wrap_next_tile_grp0 = !group_major_en && has_next_tile
                                    && per_tile_store_en && !bg_prefetch_en;
+    wire        wrap_next_tile_prm0 = !group_major_en && has_next_tile
+                                   && (db_en || per_tile_store_en);
     wire        has_next_wgt_grp = wgt_pp_en
                                 && (ks_has_more_in_grp || grp_has_more_in_tile || wrap_next_tile_grp0);
+    wire        has_next_prm_grp = param_only_pp_en
+                                && (grp_has_more_in_tile || wrap_next_tile_prm0);
     wire [31:0] next_wgt_words   = shared_dense_wgt_words;
     wire [31:0] wgt_grp_stride_bytes = wgt_group_stride << 2;
     wire        pf_new_oc_grp = !ks_has_more_in_grp;
@@ -928,7 +953,9 @@ module npu_ctrl #(
     wire [6:0]  sel_ks_nch    = (state == S_RELOAD_WGT) ? row_group_nch[6:0] : pf_wgt_nch[6:0];
     wire [31:0] shared_ks_off_bytes =
         sh_esz32(mul32x7({16'd0, sel_ks_start}, sel_ks_nch), cfg_int16);
-    wire [15:0] sel_param_grp_idx = (state == S_RELOAD_PARAM) ? oc_group_idx : wgt_pf_grp_idx;
+    wire [15:0] sel_param_grp_idx = (state == S_RELOAD_PARAM) ? oc_group_idx
+                                  : wgt_pf_active             ? wgt_pf_grp_idx
+                                  : pf_oc_grp;
     wire [31:0] shared_param_grp_off_bytes =
         row_param_grp ? ((row_ctrl_group == 7'd0) ? 32'd0
                          : (({16'd0, sel_param_grp_idx} << 4) << row_ctrl_sh))
@@ -939,6 +966,8 @@ module npu_ctrl #(
     wire        wgt_pf_tag_match  = (wgt_pf_grp_idx == oc_group_idx)
                                  && (!wgt_k_slice || (wgt_pf_ks0 == wgt_k_start));
     wire        wgt_pf_hit        = wgt_pp_en && wgt_pf_tag_match
+                                 && (wgt_pf_ready || wgt_pf_done_now);
+    wire        param_pf_hit      = param_only_pp_en && (wgt_pf_grp_idx == oc_group_idx)
                                  && (wgt_pf_ready || wgt_pf_done_now);
     wire [31:0] sel_wgt_grp_off_bytes = (state == S_RELOAD_WGT)
                                       ? ((oc_group_idx == 16'd0) ? 32'd0
@@ -1165,7 +1194,9 @@ module npu_ctrl #(
                 wgt_pf_param_step <= 1'b0;
                 wgt_pf_ready      <= 1'b0;
             end else begin
-                if (dma_done && wgt_pf_active && (state != S_WAIT_RELOAD_WGT)) begin
+                if (dma_done && wgt_pf_active
+                    && (state != S_WAIT_RELOAD_WGT)
+                    && (state != S_WAIT_RELOAD_PARAM)) begin
                     if (wgt_pf_need_param) begin
                         // Weight prefetch completed; chain next OC group's param block
                         // into the alternate PARAM_HALF before marking wgt_pf_ready.
@@ -1194,7 +1225,7 @@ module npu_ctrl #(
                                          + (st_group_major
                                             ? (st_group_offset + sh_st_ddr_row_off)
                                             : 32'd0);
-                        if (is_add_op)
+                        if (is_dual_in)
                             st_dma_sram_addr <= (db_en && st_bank ? ofm_half_now : 16'd0);
                         else
                             st_dma_sram_addr <= cfg_out_base
@@ -1208,7 +1239,7 @@ module npu_ctrl #(
                         st_dma_out_stride <= st_nhwc_row_stride;
                         if (st_group_major)
                             st_dma_src_row_len <= st_src_stride;
-                        else if ((is_add_op || is_concat_op) && cfg_tile_w != 0)
+                        else if ((is_add_op || is_mul_op || is_concat_op) && cfg_tile_w != 0)
                             st_dma_src_row_len <= padded_tile_out_row_words;
                         else
                             st_dma_src_row_len <= 16'd0;
@@ -1302,8 +1333,10 @@ module npu_ctrl #(
                                          > (swap_next ? p0_depth_w : p1_depth_w))) begin
                             hw_error_code <= 4'd5;
                             state <= S_ERROR;
-                        // E6: Conv/FC k_depth exceeds 16-bit k_depth register
-                        end else if ((cfg_layer_mode[3:0] == 4'd0 || cfg_layer_mode[3:0] == 4'd2)
+                        // E6: Conv/FC/Deconv k_depth exceeds 16-bit k_depth register
+                        end else if ((cfg_layer_mode[3:0] == 4'd0
+                                      || cfg_layer_mode[3:0] == 4'd2
+                                      || cfg_layer_mode[3:0] == 4'd6)
                                      && (kd_elems32 > 32'd65535)) begin
                             hw_error_code <= 4'd6;
                             state <= S_ERROR;
@@ -1400,9 +1433,11 @@ module npu_ctrl #(
                         // the post-swap banks.
                         if (skip_act_load)
                             act_role_swap <= ~act_role_swap;
-                        if (is_add_op || is_concat_op)
+                        if (is_dual_in || is_concat_op) begin
+                            cur_tile_ddr_offset <= 32'd0;
+                            ping_pong_flag      <= 1'b0;
                             state <= S_LOAD_ADD_B;
-                        else
+                        end else
                             state <= S_LOAD_PARAM;
                     end else begin
                         act_role_swap <= 1'b0;  // fresh IFM load
@@ -1449,7 +1484,7 @@ module npu_ctrl #(
                     if (ctrl_abort) begin
                         state <= S_DONE;
                     end else if (dma_done) begin
-                        if (is_add_op || is_concat_op) begin
+                        if (is_dual_in || is_concat_op) begin
                             cur_tile_ddr_offset <= 32'd0;  // Reset for Add B
                             ping_pong_flag <= 1'b0;  // Tile 0,0 uses bank 0
                             state <= S_LOAD_ADD_B;
@@ -1640,7 +1675,7 @@ module npu_ctrl #(
                                 pts_td_latched   <= 1'b1;
                             end else if (per_tile_store_en
                                          && st_dma_en && !db_en
-                                         && !is_add_op && !is_concat_op
+                                         && !is_add_op && !is_mul_op && !is_concat_op
                                          && !(group_major_en && oc_group_done)) begin
                                 // Single-buffer PTS with dual DMA: drain current
                                 // tile from OFM[0] via u_dma_wr while loading
@@ -1764,7 +1799,7 @@ module npu_ctrl #(
                         end else if (bg_prefetch_en && has_next_tile
                                      && !prefetch_active && !prefetch_ready
                                      && !wgt_pf_active && !rsz_m_busy
-                                     && !next_param_active && !tile_done
+                                     && !next_param_active && !oc_group_done && !tile_done
                                      && !compute_done && !comp_done_latched) begin
                             // Background prefetch: kick off tile k+1 input load into
                             // the alternate IFM half while compute works on tile k.
@@ -1822,12 +1857,39 @@ module npu_ctrl #(
                             wgt_pf_grp_idx    <= pf_oc_grp;
                             wgt_pf_grp_off_b  <= pf_grp_off_b;
                             wgt_pf_ks0        <= pf_ks0;
+                        end else if (has_next_prm_grp
+                                     && !wgt_pf_active && !wgt_pf_ready
+                                     && !prefetch_active && !next_param_active
+                                     && (!bg_prefetch_en || prefetch_ready || !has_next_tile)
+                                     && !oc_group_done
+                                     && !tile_done && !tile_done_latched && !pts_td_latched
+                                     && !compute_done && !comp_done_latched) begin
+                            // Resident-weight param ping-pong prefetch (e.g. wide DWConv/Conv
+                            // with out_c > 768 whose weights fit on-chip): load next 64-ch
+                            // param group into ~param_ping_pong while compute runs current group.
+                            dma_start         <= 1'b1;
+                            dma_dir           <= 1'b0;
+                            dma_sram_sel      <= 2'd2;
+                            dma_ext_addr      <= cfg_dma_param_addr + shared_param_grp_off_bytes;
+                            dma_sram_addr     <= (~param_ping_pong) ? PARAM_HALF : 16'd0;
+                            dma_xfer_len      <= param_grp_words;
+                            dma_row_len       <= 16'd0;
+                            dma_row_count     <= 16'd0;
+                            dma_src_row_len   <= 16'd0;
+                            dma_out_stride    <= 32'd0;
+                            wgt_pf_active     <= 1'b1;
+                            wgt_pf_param_step <= 1'b1;
+                            wgt_pf_new_grp    <= 1'b1;
+                            wgt_pf_grp_idx    <= pf_oc_grp;
+                            wgt_pf_grp_off_b  <= 32'd0;
+                            wgt_pf_ks0        <= 16'd0;
                         end
 
                         // ─── Prefetch DMA completion: flip ping_pong_flag ───
                         if (dma_done && prefetch_active) begin
                             if (bg_prefetch_en) begin
-                                if ((cfg_dma_add_b_addr != 0) && !prefetch_b_step) begin
+                                if ((is_dual_in || is_concat_op)
+                                    && (cfg_dma_add_b_addr != 0) && !prefetch_b_step) begin
                                     // Chain branch-B prefetch into the same alternate half.
                                     dma_start     <= 1'b1;
                                     dma_dir       <= 1'b0;
@@ -1863,7 +1925,7 @@ module npu_ctrl #(
                                              $time, ping_pong_flag, ~ping_pong_flag);
                                     `endif
                                 end
-                                if (cfg_dma_add_b_addr != 0) begin
+                                if ((is_dual_in || is_concat_op) && (cfg_dma_add_b_addr != 0)) begin
                                     add_b_reload <= 1'b1;
                                     state <= S_LOAD_ADD_B;
                                 end else if (st_dma_en && st_busy
@@ -1887,7 +1949,8 @@ module npu_ctrl #(
                             // Pool stream: no weights — act slice only
                             state <= S_DWS_RELOAD_ACT;
                         end else if (oc_group_done && cfg_dma_wgt_per_oc != 0
-                                     && !group_major_en) begin
+                                     && !group_major_en
+                                     && (wgt_pf_hit || (!prefetch_active && !next_param_active))) begin
                             if (wgt_pf_hit) begin
                                 wgt_pf_active     <= 1'b0;
                                 wgt_pf_param_step <= 1'b0;
@@ -1907,10 +1970,27 @@ module npu_ctrl #(
                                 state <= S_RELOAD_WGT;
                             end
                         end else if (oc_group_done && param_needs_reload
-                                     && !group_major_en) begin
-                            // Weights already resident; this group still needs
-                            // its own parameter block.
-                            state <= S_RELOAD_PARAM;
+                                     && !group_major_en
+                                     && (param_pf_hit || (!prefetch_active && !next_param_active))) begin
+                            // Weights already resident; this group needs its
+                            // own parameter block (1-cycle flip on ping-pong hit).
+                            if (param_pf_hit) begin
+                                wgt_pf_active     <= 1'b0;
+                                wgt_pf_param_step <= 1'b0;
+                                wgt_pf_ready      <= 1'b0;
+                                param_ping_pong   <= ~param_ping_pong;
+                                cur_oc_grp        <= wgt_pf_grp_idx;
+                                wgt_reload_done   <= 1'b1;
+                                state             <= S_RELOAD_ACK;
+                            end else if (param_only_pp_en && wgt_pf_active) begin
+                                state <= S_WAIT_RELOAD_PARAM;
+                            end else begin
+                                wgt_pf_ready <= 1'b0;
+                                cur_oc_grp   <= oc_group_idx;
+                                if (param_only_pp_en)
+                                    param_ping_pong <= ~param_ping_pong;
+                                state <= S_RELOAD_PARAM;
+                            end
                         end
 
                         // ─── Compute done (final tile) ───
@@ -2009,7 +2089,7 @@ module npu_ctrl #(
                         // Add (op 4) computes in-place in the input region;
                         // everything else (incl. Concat, which also has
                         // add_b != 0 for its preload) stores from out region.
-                        if (is_add_op)
+                        if (is_dual_in)
                             dma_sram_addr <= (db_en && store_bank ? ofm_half_now : 16'd0);
                         else
                             dma_sram_addr <= cfg_out_base
@@ -2027,7 +2107,7 @@ module npu_ctrl #(
                         dma_out_stride <= r_nhwc_row_stride;
                         if (group_major_en)
                             dma_src_row_len <= r_store_src_stride;
-                        else if ((is_add_op || is_concat_op) && cfg_tile_w != 0)
+                        else if ((is_add_op || is_mul_op || is_concat_op) && cfg_tile_w != 0)
                             dma_src_row_len <= padded_tile_out_row_words;
                         else
                             dma_src_row_len <= 16'd0;  // same as row_len
@@ -2283,7 +2363,20 @@ module npu_ctrl #(
                     if (ctrl_abort) begin
                         state <= S_DONE;
                     end else if (dma_done) begin
-                        if (group_major_en)
+                        if (wgt_pf_active) begin
+                            wgt_pf_active     <= 1'b0;
+                            wgt_pf_param_step <= 1'b0;
+                            wgt_pf_ready      <= 1'b0;
+                            param_ping_pong   <= ~param_ping_pong;
+                            if (wgt_pf_grp_idx != oc_group_idx) begin
+                                cur_oc_grp <= oc_group_idx;
+                                state      <= S_RELOAD_PARAM;
+                            end else begin
+                                cur_oc_grp      <= wgt_pf_grp_idx;
+                                wgt_reload_done <= 1'b1;
+                                state           <= S_RELOAD_ACK;
+                            end
+                        end else if (group_major_en)
                             state <= S_GROUP_LOAD_ACT;
                         else begin
                             wgt_reload_done <= 1'b1;  // both weights + params reloaded
@@ -2461,14 +2554,14 @@ module npu_ctrl #(
                         // cfg_act_base (in-place). Key on op_type, not add_b_addr:
                         // Concat has add_b != 0 (preload) but stores from out_base.
                         // DW/Pool stream: output accumulated in the fixed high region.
-                        if (is_add_op)
+                        if (is_dual_in)
                             dma_sram_addr <= (db_en && store_bank ? ofm_half_now : 16'd0);
                         else if (slice_stream)
                             dma_sram_addr <= `DW_STREAM_OUT_BASE;
                         else
                             dma_sram_addr <= cfg_out_base + (db_en && store_bank ? ofm_half_now : 16'd0);
-                        // For DB_EN Add: use tile_in_words (same as output size per tile)
-                        dma_xfer_len  <= (db_en && is_add_op) ? tile_in_words : out_words;
+                        // For DB_EN Add/Mul dual-input: use tile_in_words (same as output size per tile)
+                        dma_xfer_len  <= (db_en && is_dual_in) ? tile_in_words : out_words;
                         // 1D mode for final store (clear any 2D params)
                         dma_row_len   <= 16'd0;
                         dma_row_count <= 16'd0;

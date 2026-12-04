@@ -38,7 +38,7 @@ def compute_offline_geometry(
     dh = dh if dh else 1
     dw = dw if dw else 1
     is_pool = (op_type == 3)
-    is_add_cat = (op_type in (4, 7))
+    is_add_cat = (op_type in (4, 7, 8))
     is_rsz = (op_type == 5)
     gpool = (pool_cfg >> 20) & 1
 
@@ -73,7 +73,7 @@ def compute_offline_geometry(
     if last_tw <= 0 or last_tw > eff_tw:
         last_tw = eff_tw
 
-    vol_ch = out_c if op_type == 4 else (in_c if op_type == 7 else 1)
+    vol_ch = out_c if op_type in (4, 8) else (in_c if op_type == 7 else 1)
     v00 = eff_th * eff_tw * vol_ch
     v01 = eff_th * last_tw * vol_ch
     v10 = last_th * eff_tw * vol_ch

@@ -161,7 +161,7 @@ module npu_compute_tb #(
     wire [15:0] tb_raw_ltw = (cfg_tile_h != 16'd0) ? (cfg_out_w - (tb_nw - 16'd1) * cfg_tile_w) : cfg_out_w;
     wire [15:0] tb_last_th = (tb_raw_lth == 16'd0 || tb_raw_lth > tb_eff_th) ? tb_eff_th : tb_raw_lth;
     wire [15:0] tb_last_tw = (tb_raw_ltw == 16'd0 || tb_raw_ltw > tb_eff_tw) ? tb_eff_tw : tb_raw_ltw;
-    wire [31:0] tb_vol_ch  = (cfg_op_type == 8'd4) ? {16'd0, cfg_out_c}
+    wire [31:0] tb_vol_ch  = (cfg_op_type == 8'd4 || cfg_op_type == 8'd8) ? {16'd0, cfg_out_c}
                            : (cfg_op_type == 8'd7) ? {16'd0, cfg_in_c} : 32'd1;
     wire [15:0] tb_tih = (cfg_tile_h == 16'd0) ? cfg_in_h
                        : (cfg_op_type == 8'd4 || cfg_op_type == 8'd7) ? cfg_tile_h

@@ -58,6 +58,7 @@ ifeq ($(DUT),npu_top)
 VERILOG_SOURCES = $(RTL_DIR)/npu_ppu.v \
                   $(RTL_DIR)/npu_ppu_bank.v \
                   $(RTL_DIR)/npu_csr.v \
+                  $(RTL_DIR)/npu_cmdq.v \
                   $(RTL_DIR)/npu_sram.v \
                   $(RTL_DIR)/npu_sram_wide.v \
                   $(RTL_DIR)/npu_act_pool.v \

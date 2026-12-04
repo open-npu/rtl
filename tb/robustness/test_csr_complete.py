@@ -156,6 +156,7 @@ async def test_rw_roundtrip(dut):
         (0x05C, "PADDING"),
         (0x060, "POOL_CFG"),
         (0x064, "RESIZE_CFG"),
+        (0x068, "DECONV_CFG"),
         (0x06C, "CONCAT_CFG"),
         (0x070, "TILE_CFG"),
         (0x074, "TILE_COUNT"),
@@ -179,6 +180,7 @@ async def test_rw_roundtrip(dut):
         (0x18C, "POST_CLAMP"),
         (0x190, "POST_ACT_CFG"),
         (0x19C, "POST_ADD_STRIDE"),
+        (0x1E4, "CMDQ_ADDR"),
     ]
 
     # Write unique values

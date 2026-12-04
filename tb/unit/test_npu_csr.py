@@ -21,6 +21,16 @@ async def init_dut(dut):
     dut.hw_curr_layer.value = 0
     dut.hw_perf_cnt.value = 0
     dut.hw_mac_cnt.value = 0
+    dut.cmdq_csr_we.value = 0
+    dut.cmdq_csr_addr.value = 0
+    dut.cmdq_csr_wdata.value = 0
+    dut.cmdq_busy.value = 0
+    dut.cmdq_done.value = 0
+    dut.cmdq_error.value = 0
+    dut.cmdq_done_pulse.value = 0
+    dut.cmdq_steps_done.value = 0
+    dut.cmdq_addr_upd_en.value = 0
+    dut.cmdq_addr_upd.value = 0
 
     # Zero WB signals
     dut.wb_cyc_i.value = 0
