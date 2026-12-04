@@ -1,5 +1,8 @@
 # Open-NPU RTL
 
+> [!IMPORTANT]
+> **本仓库已合并迁移至 [xiaoyaopeng/owlet-npu/rtl](https://github.com/xiaoyaopeng/owlet-npu/tree/main/rtl)**（统一单仓 **[Owlet NPU](https://github.com/xiaoyaopeng/owlet-npu)**），后续开发请移步新仓库。
+
 [English](README.md)
 
 Open-NPU 神经网络加速器的可综合 Verilog 硬件实现。

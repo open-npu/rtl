@@ -1,5 +1,8 @@
 # Open-NPU RTL
 
+> [!IMPORTANT]
+> **This repository has moved to [xiaoyaopeng/owlet-npu/rtl](https://github.com/xiaoyaopeng/owlet-npu/tree/main/rtl)** (part of the unified **[Owlet NPU](https://github.com/xiaoyaopeng/owlet-npu)** monorepo). Active development continues there.
+
 [中文版](README_CN.md)
 
 Hardware implementation of the Open-NPU neural network accelerator in synthesizable Verilog.
